@@ -35,17 +35,14 @@ impl SsoNonce {
         Ok(())
     }
 
-    pub async fn delete(&self, conn: &Conn) -> Result<()> {
-        conn.execute(r"DELETE FROM sso_nonces WHERE nonce = $1", &[&self.nonce]).await.ise()?;
-        Ok(())
-    }
-
     pub async fn purge_expired(conn: &Conn, expire_before: DateTime<Utc>) -> Result<()> {
         conn.execute(r"DELETE FROM sso_nonces WHERE created_at < $1", &[&expire_before]).await.ise()?;
         Ok(())
     }
 
-    pub async fn get(conn: &Conn, nonce: &str) -> Result<Option<Self>> {
-        Ok(conn.query_opt(r"SELECT * FROM sso_nonces WHERE nonce = $1", &[&nonce]).await.ise()?.map(Into::into))
+    /// Atomically consume a nonce: delete it and return it if it existed, so each nonce can be
+    /// redeemed at most once even under concurrent logins.
+    pub async fn take(conn: &Conn, nonce: &str) -> Result<Option<Self>> {
+        Ok(conn.query_opt(r"DELETE FROM sso_nonces WHERE nonce = $1 RETURNING nonce, created_at", &[&nonce]).await.ise()?.map(Into::into))
     }
 }

@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::api::core::two_factor::email::{self, EmailTokenData};
 use crate::api::core::two_factor::yubikey;
 use crate::config::SSO_CALLBACK_URL;
-use crate::db::{AuthRequest, Event, OrgPolicyType, OrganizationPolicy, SsoNonce};
+use crate::db::{AuthRequest, Event, OrgPolicyType, OrganizationPolicy, SsoNonce, SsoUser};
 use crate::{
     // util::{CookieManager, CustomRedirect},
     CONFIG,
@@ -173,13 +173,6 @@ async fn refresh_login(data: ConnectData, conn: &Conn) -> Result<Json<Value>> {
     Ok(Json(result))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct TokenPayload {
-    exp: i64,
-    email: Option<String>,
-    nonce: String,
-}
-
 async fn authorization_login(data: ConnectData, user_uuid: &mut Option<Uuid>, conn: &Conn, ip: &ClientIp) -> Result<Json<Value>> {
     let scope = data.scope.as_ref().unwrap();
     if scope != "api offline_access" {
@@ -189,49 +182,101 @@ async fn authorization_login(data: ConnectData, user_uuid: &mut Option<Uuid>, co
     let scope_vec = vec!["api".into(), "offline_access".into()];
     let code = data.code.as_ref().unwrap();
 
-    let (refresh_token, id_token, userinfo) = match get_auth_code_access_token(code).await {
-        Ok((refresh_token, id_token, userinfo)) => (refresh_token, id_token, userinfo),
+    // Exchanges the code and verifies the id_token (signature, issuer, audience, expiry).
+    let sso = match get_auth_code_access_token(code).await {
+        Ok(sso) => sso,
         Err(err) => err!(err),
     };
+    let refresh_token = sso.refresh_token.clone();
 
-    // We only read the (already provider-verified) id_token to extract the nonce; signature was checked during token exchange.
-    let token = jsonwebtoken::dangerous::insecure_decode::<TokenPayload>(id_token.as_str()).unwrap().claims;
-
-    // let expiry = token.exp;
-    let nonce = token.nonce;
-    let mut new_user = false;
-
-    let Some(sso_nonce) = SsoNonce::get(conn, &nonce).await? else {
+    // The nonce must be one we issued from /connect/authorize, recently, and is single-use.
+    let Some(sso_nonce) = SsoNonce::take(conn, &sso.nonce).await? else {
         err!("Invalid nonce");
     };
-    sso_nonce.delete(conn).await?;
-
-    // let expiry = token.exp;
-    let user_email = match token.email {
-        Some(email) => email,
-        None => userinfo.email().unwrap().to_owned().to_string(),
-    };
     let now = Utc::now();
+    if now - sso_nonce.created_at > chrono::Duration::minutes(15) {
+        err!("Expired nonce");
+    }
 
-    let mut user = match User::find_by_email(conn, &user_email).await? {
-        Some(user) => user,
+    // Resolve the account: by the stable SSO binding first, then (first login only) by email.
+    let mut link_identity = false;
+    let mut user = match SsoUser::find_by_identifier(conn, &sso.identifier).await? {
+        Some(sso_user) => match User::get(conn, sso_user.user_uuid).await? {
+            Some(user) => user,
+            None => err!("SSO user not found"),
+        },
         None => {
-            new_user = true;
-            User::new(user_email.clone())
+            let existing = match User::find_by_email(conn, &sso.email).await? {
+                Some(user) => Some(user),
+                None if sso.raw_email != sso.email => User::find_by_email(conn, &sso.raw_email).await?,
+                None => None,
+            };
+            match existing {
+                Some(user) => {
+                    if SsoUser::find_by_user(conn, user.uuid).await?.is_some() {
+                        err!(
+                            "Existing SSO user with same email",
+                            format!("SSO identity {} vs. account {} bound to another identity", sso.identifier, user.email)
+                        )
+                    }
+                    // Only take over an existing account by email if the provider vouches for it.
+                    if sso.email_verified != Some(true) {
+                        err!("Email is not verified by the SSO provider", format!("SSO identity {} for existing account {}", sso.identifier, user.email))
+                    }
+                    link_identity = true;
+                    user
+                }
+                None => {
+                    if !CONFIG.is_signup_allowed(&sso.email) {
+                        if CONFIG.settings.signups_domains_whitelist.is_empty() {
+                            err!("Signups are disabled. You will need an invitation")
+                        }
+                        err!("Email domain not allowed")
+                    }
+                    if sso.email_verified != Some(true) {
+                        err!("You need to verify your email with your provider before you can log in")
+                    }
+                    let mut user = User::new(sso.email.clone());
+                    user.verified_at = Some(now);
+                    user.save(conn).await?;
+                    link_identity = true;
+                    user
+                }
+            }
         }
     };
-
-    if new_user {
-        user.verified_at = Some(now);
-        user.save(conn).await?;
-    }
 
     // Set the user_uuid here to be passed back used for event logging.
     *user_uuid = Some(user.uuid);
 
+    if !user.enabled {
+        err!("This user has been disabled", format!("IP: {}. Username: {}.", ip.ip, user.email))
+    }
+
+    if user.private_key.is_none() && user.verified_at.is_none() {
+        // Invited stub account: the provider has verified the address.
+        user.verified_at = Some(now);
+        user.save(conn).await?;
+    }
+
+    if user.email != sso.email {
+        info!("User {} email differs from the SSO provider's ({})", user.uuid, sso.email);
+    }
+
     let (mut device, new_device) = get_device(&data, conn, &user).await?;
 
     let twofactor_token = twofactor_auth(user.uuid, &data, &mut device, ip, conn).await?;
+
+    // Bind the SSO identity only once the login (including 2FA) has succeeded.
+    if link_identity {
+        SsoUser {
+            user_uuid: user.uuid,
+            identifier: sso.identifier.clone(),
+        }
+        .save(conn)
+        .await?;
+        info!("Linked SSO identity {} to user {}", sso.identifier, user.uuid);
+    }
 
     if CONFIG.mail_enabled()
         && new_device
@@ -1007,30 +1052,59 @@ async fn authorize(Query(data): Query<AuthorizeData>, mut jar: CookieJar) -> Res
     }
 }
 
-async fn get_auth_code_access_token(code: &str) -> Result<(String, String, CoreUserInfoClaims), &'static str> {
+/// What a successful authorization-code exchange tells us about the user, taken from a
+/// verified id_token (falling back to the userinfo endpoint for email claims).
+struct SsoUserInfo {
+    refresh_token: String,
+    /// `"{issuer}/{subject}"`: stable identity used to bind the account.
+    identifier: String,
+    /// Lowercased email.
+    email: String,
+    /// Email exactly as the provider sent it (for matching legacy accounts).
+    raw_email: String,
+    email_verified: Option<bool>,
+    nonce: String,
+}
+
+async fn get_auth_code_access_token(code: &str) -> Result<SsoUserInfo, String> {
     let oidc_code = AuthorizationCode::new(String::from(code));
-    match get_client_from_sso_config().await {
-        Ok((http_client, client)) => match client.exchange_code(oidc_code).request_async(&http_client).await {
-            Ok(token_response) => {
-                //let refresh_token = token_response.refresh_token():
-                let refreshtoken = match token_response.refresh_token() {
-                    Some(token) => token.secret().to_string(),
-                    None => String::new(),
-                };
-                let id_token = token_response.extra_fields().id_token().unwrap().to_string();
+    let (http_client, client) = get_client_from_sso_config().await.map_err(|_| "unable to find client".to_string())?;
 
-                let access_token: AccessToken = token_response.access_token().to_owned();
-                let userinfo: CoreUserInfoClaims = match client.user_info(access_token, None).request_async(&http_client).await {
-                    Ok(userinfo) => userinfo,
-                    Err(_err) => return Err("Failed to contact userinfo endpoint"),
-                };
+    let token_response = client.exchange_code(oidc_code).request_async(&http_client).await.map_err(|_| "Failed to contact token endpoint".to_string())?;
 
-                Ok((refreshtoken, id_token, userinfo))
-            }
-            Err(_err) => Err("Failed to contact token endpoint"),
-        },
-        Err(_err) => Err("unable to find client"),
-    }
+    let Some(id_token) = token_response.extra_fields().id_token() else {
+        return Err("Token response did not contain an id_token".to_string());
+    };
+
+    // Verify signature (against the provider's JWKS), issuer, audience and expiry. The nonce is
+    // only required to be present here; the caller matches it against the nonces we issued
+    // (and consumes it), since it isn't known before decoding.
+    let nonce_present = |nonce: Option<&Nonce>| -> Result<(), String> { nonce.map(|_| ()).ok_or_else(|| "missing nonce".to_string()) };
+    let claims = id_token.claims(&client.id_token_verifier(), nonce_present).map_err(|e| format!("Could not verify id_token: {e}"))?;
+
+    let nonce = claims.nonce().map(|n| n.secret().clone()).ok_or_else(|| "missing nonce".to_string())?;
+    let identifier = format!("{}/{}", claims.issuer().as_str(), claims.subject().as_str());
+
+    let access_token: AccessToken = token_response.access_token().to_owned();
+    let userinfo: CoreUserInfoClaims = client
+        .user_info(access_token, Some(claims.subject().clone()))
+        .request_async(&http_client)
+        .await
+        .map_err(|_| "Failed to contact userinfo endpoint".to_string())?;
+
+    let Some(raw_email) = claims.email().or_else(|| userinfo.email()).map(|e| e.as_str().to_string()) else {
+        return Err("Neither id token nor userinfo contained an email".to_string());
+    };
+    let email_verified = claims.email_verified().or_else(|| userinfo.email_verified());
+
+    Ok(SsoUserInfo {
+        refresh_token: token_response.refresh_token().map(|t| t.secret().to_string()).unwrap_or_default(),
+        identifier,
+        email: raw_email.to_lowercase(),
+        raw_email,
+        email_verified,
+        nonce,
+    })
 }
 
 #[cfg(test)]
