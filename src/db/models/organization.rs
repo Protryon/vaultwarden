@@ -523,6 +523,20 @@ impl UserOrganization {
     }
 
     pub async fn delete(&self, conn: &Conn) -> Result<()> {
+        // Drop the member's collection and group assignments in this org too (dani's
+        // `delete_all_by_user_and_org`), so they can't resurface if the user is re-invited.
+        conn.execute(
+            r"DELETE FROM collection_users WHERE user_uuid = $1 AND collection_uuid IN (SELECT uuid FROM collections WHERE organization_uuid = $2)",
+            &[&self.user_uuid, &self.organization_uuid],
+        )
+        .await
+        .ise()?;
+        conn.execute(
+            r"DELETE FROM group_users WHERE user_uuid = $1 AND group_uuid IN (SELECT uuid FROM groups WHERE organization_uuid = $2)",
+            &[&self.user_uuid, &self.organization_uuid],
+        )
+        .await
+        .ise()?;
         conn.execute(r"DELETE FROM user_organizations WHERE user_uuid = $1 AND organization_uuid = $2", &[&self.user_uuid, &self.organization_uuid])
             .await
             .ise()?;

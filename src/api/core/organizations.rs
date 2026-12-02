@@ -3505,4 +3505,77 @@ mod tests {
         let resp = outsider.post(&format!("/api/ciphers/import-organization?organizationId={org_id}"), body).await;
         assert!(resp.status >= 400, "non-member import must be rejected: {} {}", resp.status, resp.body);
     }
+
+    // --- collection access requires a confirmed, non-revoked membership -------------
+
+    #[tokio::test]
+    async fn unconfirmed_member_has_no_collection_access() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Unconfirmed").await["id"].as_str().unwrap().to_string();
+        let col = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let cipher_id = owner.create_org_cipher(&org_id, &col, "2.secret|mac").await["id"].as_str().unwrap().to_string();
+
+        // Invite scoped to the collection (auto-accepted since mail is off) but never confirm.
+        let invite = json!({ "emails": [member.email], "type": 2, "accessAll": false, "groups": [], "collections": [{ "id": col, "readOnly": false, "hidePasswords": false }] });
+        owner.post(&format!("/api/organizations/{org_id}/users/invite"), invite).await.assert_ok();
+
+        let resp = member.get(&format!("/api/ciphers/{cipher_id}")).await;
+        assert!(resp.status >= 400, "accepted-but-unconfirmed member must not read org ciphers: {} {}", resp.status, resp.body);
+
+        // The admin UI still shows the pending member's assigned collection.
+        let member_id = member.user_id.unwrap();
+        let details = owner.get(&format!("/api/organizations/{org_id}/users/{member_id}?includeCollections=true")).await;
+        details.assert_ok();
+        assert_eq!(details.json()["collections"].as_array().map(Vec::len), Some(1), "{}", details.body);
+    }
+
+    #[tokio::test]
+    async fn revoked_member_loses_collection_access() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Revoked").await["id"].as_str().unwrap().to_string();
+        let col = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let cipher_id = owner.create_org_cipher(&org_id, &col, "2.secret|mac").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member_scoped(&org_id, &member, &[(col.as_str(), false, false)]).await;
+        member.get(&format!("/api/ciphers/{cipher_id}")).await.assert_ok();
+
+        owner.put(&format!("/api/organizations/{org_id}/users/{member_id}/revoke"), json!({})).await.assert_ok();
+        let resp = member.get(&format!("/api/ciphers/{cipher_id}")).await;
+        assert!(resp.status >= 400, "revoked member must not read org ciphers: {} {}", resp.status, resp.body);
+    }
+
+    #[tokio::test]
+    async fn removed_member_assignments_are_deleted() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Removed").await["id"].as_str().unwrap().to_string();
+        let col = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let cipher_id = owner.create_org_cipher(&org_id, &col, "2.secret|mac").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member_scoped(&org_id, &member, &[(col.as_str(), false, false)]).await;
+
+        owner.delete(&format!("/api/organizations/{org_id}/users/{member_id}")).await.assert_ok();
+
+        // Re-invite with no collections and confirm: the old grant must not come back.
+        owner.add_org_member_scoped(&org_id, &member, &[]).await;
+        let resp = member.get(&format!("/api/ciphers/{cipher_id}")).await;
+        assert!(resp.status >= 400, "stale collection grant resurfaced after re-invite: {} {}", resp.status, resp.body);
+    }
+
+    #[tokio::test]
+    async fn editing_one_member_keeps_other_members_collections() {
+        let owner = TestClient::register_and_login().await;
+        let alice = TestClient::register_and_login().await;
+        let bob = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Edit").await["id"].as_str().unwrap().to_string();
+        let col = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let cipher_id = owner.create_org_cipher(&org_id, &col, "2.secret|mac").await["id"].as_str().unwrap().to_string();
+        let alice_id = owner.add_org_member_scoped(&org_id, &alice, &[(col.as_str(), false, false)]).await;
+        owner.add_org_member_scoped(&org_id, &bob, &[(col.as_str(), false, false)]).await;
+
+        let edit = json!({ "type": 2, "accessAll": false, "groups": [], "collections": [{ "id": col, "readOnly": true, "hidePasswords": false }] });
+        owner.put(&format!("/api/organizations/{org_id}/users/{alice_id}"), edit).await.assert_ok();
+
+        bob.get(&format!("/api/ciphers/{cipher_id}")).await.assert_ok();
+    }
 }

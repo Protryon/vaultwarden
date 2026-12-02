@@ -261,9 +261,8 @@ impl CollectionUser {
                 r"
         SELECT cu.*
         FROM collection_users cu
-        INNER JOIN user_collection_auth uca ON uca.collection_uuid = cu.collection_uuid AND uca.user_uuid = $1
         INNER JOIN collections co ON co.uuid = cu.collection_uuid
-        WHERE co.organization_uuid = $2
+        WHERE cu.user_uuid = $1 AND co.organization_uuid = $2
         ",
                 &[&user_uuid, &organization_uuid],
             )
