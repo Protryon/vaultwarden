@@ -386,6 +386,12 @@ pub struct AdvancedConfig {
     /// Useful to hide other servers in the local network. Check the WIKI for more etails
     #[serde(default)]
     pub icon_blacklist_ips: Vec<IpNetwork>,
+    /// Icon blacklist non global IPs |> Refuse to fetch icons from any non global IP address
+    /// (loopback, private, link-local, ...), checked on every resolved address, including after redirects.
+    /// Useful to secure your internal environment: See https://en.wikipedia.org/wiki/Reserved_IP_addresses for a list of IPs which it will block.
+    /// Requests through an outbound proxy (HTTP_PROXY, HTTPS_PROXY or ALL_PROXY) aren't checked, because the proxy resolves the names.
+    #[serde(default = "default_true")]
+    pub icon_blacklist_non_global_ips: bool,
     /// Disable Two-Factor remember |> Enabling this would force the users to use a second factor to login every time.
     /// Note that the checkbox would still be present, but ignored.
     #[serde(default)]

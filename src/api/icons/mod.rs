@@ -1,5 +1,5 @@
 use std::{
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -17,6 +17,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::{
     Client, Response,
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{self, HeaderMap, HeaderValue},
 };
 use tokio::{
@@ -30,7 +31,7 @@ use html5gum::{Emitter, HtmlString, Readable, StringReader, Tokenizer};
 use crate::{
     CONFIG, MapResult,
     config::IconService,
-    util::{Cached, get_reqwest_client_builder},
+    util::{Cached, get_reqwest_client_builder, is_global},
 };
 
 // TODO: unpanickify this file
@@ -55,26 +56,76 @@ static CLIENT: Lazy<Client> = Lazy::new(|| {
     // Generate the cookie store
     let cookie_store = Arc::new(Jar::default());
 
-    // Reuse the client between requests
-    let client = get_reqwest_client_builder()
-        .cookie_provider(Arc::clone(&cookie_store))
-        .timeout(Duration::from_secs(CONFIG.advanced.icon_download_timeout))
-        .default_headers(default_headers.clone());
-
-    match client.build() {
-        Ok(client) => client,
-        Err(e) => {
-            error!("Possible trust-dns error, trying with trust-dns disabled: '{e}'");
-            get_reqwest_client_builder()
-                .cookie_provider(cookie_store)
-                .timeout(Duration::from_secs(CONFIG.advanced.icon_download_timeout))
-                .default_headers(default_headers)
-                .hickory_dns(false)
-                .build()
-                .expect("Failed to build client")
+    // Every host this client connects to is checked against the blacklists: names through
+    // the custom resolver (on each address actually used, so DNS rebinding can't slip through),
+    // and literal IPs in redirect targets in the redirect policy (they never reach the resolver).
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects");
         }
-    }
+        let blocked = match attempt.url().host() {
+            None => return attempt.error("Invalid host"),
+            Some(host) => check_host_blacklist_reason(&host),
+        };
+        match blocked {
+            Some(reason) => {
+                let msg = format!("Redirect to blacklisted host '{}' ({reason:?})", attempt.url().host_str().unwrap_or_default());
+                attempt.error(msg)
+            }
+            None => attempt.follow(),
+        }
+    });
+
+    // Reuse the client between requests
+    get_reqwest_client_builder()
+        .cookie_provider(cookie_store)
+        .timeout(Duration::from_secs(CONFIG.advanced.icon_download_timeout))
+        .default_headers(default_headers)
+        .redirect(redirect_policy)
+        .dns_resolver(Arc::new(IconDns))
+        .build()
+        .expect("Failed to build icon client")
 });
+
+/// Whether an address may not be contacted: non-global addresses (unless
+/// `icon_blacklist_non_global_ips` is off) and anything in `icon_blacklist_ips`.
+fn is_ip_blacklisted(ip: IpAddr) -> bool {
+    (CONFIG.advanced.icon_blacklist_non_global_ips && !is_global(ip)) || CONFIG.advanced.icon_blacklist_ips.iter().any(|net| net.contains(ip))
+}
+
+fn is_domain_regex_blacklisted(domain: &str) -> bool {
+    CONFIG.advanced.icon_blacklist_regex.as_ref().is_some_and(|re| re.is_match(domain))
+}
+
+/// Checks that need no DNS: the regex for names, the IP rules for literal addresses.
+fn check_host_blacklist_reason(host: &url::Host<&str>) -> Option<DomainBlacklistReason> {
+    match host {
+        url::Host::Domain(domain) => is_domain_regex_blacklisted(domain).then_some(DomainBlacklistReason::Regex),
+        url::Host::Ipv4(ip) => is_ip_blacklisted(IpAddr::V4(*ip)).then_some(DomainBlacklistReason::IP),
+        url::Host::Ipv6(ip) => is_ip_blacklisted(IpAddr::V6(*ip)).then_some(DomainBlacklistReason::IP),
+    }
+}
+
+/// DNS resolver for the icon client that refuses names whose addresses are blacklisted
+/// (port of dani's `CustomDns`).
+struct IconDns;
+
+impl Resolve for IconDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let name = name.as_str().to_owned();
+        Box::pin(async move {
+            if is_domain_regex_blacklisted(&name) {
+                return Err(format!("Blocked domain: '{name}' matched the icon blacklist regex").into());
+            }
+            let addrs: Vec<SocketAddr> = lookup_host((name.as_str(), 0)).await?.collect();
+            if let Some(addr) = addrs.iter().find(|a| is_ip_blacklisted(a.ip())) {
+                return Err(format!("IP {} for domain '{name}' is blacklisted", addr.ip()).into());
+            }
+            let addrs: Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
 
 // Build Regex only once since this takes a lot of time.
 static ICON_SIZE_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?x)(\d+)\D*(\d+)").unwrap());
@@ -166,15 +217,13 @@ async fn check_domain_blacklist_reason(domain: &str) -> Option<DomainBlacklistRe
         }
     }
 
-    if !CONFIG.advanced.icon_blacklist_ips.is_empty()
+    if (CONFIG.advanced.icon_blacklist_non_global_ips || !CONFIG.advanced.icon_blacklist_ips.is_empty())
         && let Ok(addrs) = lookup_host((domain, 0)).await
     {
         for addr in addrs {
-            for blacklist in &CONFIG.advanced.icon_blacklist_ips {
-                if blacklist.contains(addr.ip()) {
-                    debug!("IP {} for domain '{}' failed blacklist!", addr.ip(), domain);
-                    return Some(DomainBlacklistReason::IP);
-                }
+            if is_ip_blacklisted(addr.ip()) {
+                debug!("IP {} for domain '{}' failed blacklist!", addr.ip(), domain);
+                return Some(DomainBlacklistReason::IP);
             }
         }
     }
@@ -427,10 +476,16 @@ async fn get_page(url: &str) -> Result<Response> {
 }
 
 async fn get_page_with_referer(url: &str, referer: &str) -> Result<Response> {
-    match check_domain_blacklist_reason(url::Url::parse(url).unwrap().host_str().unwrap_or_default()).await {
-        Some(DomainBlacklistReason::Regex) => warn!("Favicon '{}' is from a blacklisted domain!", url),
-        Some(DomainBlacklistReason::IP) => warn!("Favicon '{}' is hosted on a non-global IP!", url),
-        None => (),
+    // Icon URLs come from the fetched page, so check them too (this used to only warn). Names
+    // are additionally checked by the resolver on connect, literal IPs only here.
+    let Ok(parsed) = url::Url::parse(url) else {
+        err_silent!("Invalid URL", url);
+    };
+    match parsed.host().as_ref().map(check_host_blacklist_reason) {
+        None => err_silent!("Invalid URL", url),
+        Some(Some(DomainBlacklistReason::Regex)) => err_silent!("Favicon is from a blacklisted domain", url),
+        Some(Some(DomainBlacklistReason::IP)) => err_silent!("Favicon is hosted on a blacklisted IP", url),
+        Some(None) => (),
     }
 
     let mut client = CLIENT.get(url);
@@ -832,4 +887,47 @@ impl Emitter for FaviconEmitter {
     fn set_doctype_system_identifier(&mut self, _: &[u8]) {}
     fn set_force_quirks(&mut self) {}
     fn set_self_closing(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use reqwest::dns::{Name, Resolve};
+
+    use super::*;
+    use crate::test_harness::init_globals;
+
+    #[test]
+    fn is_global_classifies_addresses() {
+        for ip in
+            ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"]
+        {
+            assert!(!is_global(ip.parse::<IpAddr>().unwrap()), "{ip} must not be global");
+        }
+        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(is_global(ip.parse::<IpAddr>().unwrap()), "{ip} must be global");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_global_hosts_are_blocked() {
+        init_globals().await;
+        assert!(CONFIG.advanced.icon_blacklist_non_global_ips, "non-global IP blocking should default to on");
+
+        // Literal IPs (including in redirect targets) are checked without DNS.
+        for host in ["127.0.0.1", "[::1]", "169.254.169.254", "10.0.0.1"] {
+            let url = url::Url::parse(&format!("http://{host}/")).unwrap();
+            assert!(check_host_blacklist_reason(&url.host().unwrap()).is_some(), "{host} must be blocked");
+        }
+        let url = url::Url::parse("http://8.8.8.8/").unwrap();
+        assert!(check_host_blacklist_reason(&url.host().unwrap()).is_none());
+
+        // Names are checked on every resolved address.
+        assert!(IconDns.resolve("localhost".parse::<Name>().unwrap()).await.is_err(), "localhost must not resolve for the icon client");
+
+        // And the client refuses to fetch from them.
+        assert!(get_page("http://127.0.0.1:9/favicon.ico").await.is_err());
+        assert!(get_page("http://localhost:9/favicon.ico").await.is_err());
+    }
 }
