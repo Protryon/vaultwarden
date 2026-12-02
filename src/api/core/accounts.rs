@@ -527,6 +527,14 @@ pub async fn register_send_verification_email(conn: AutoTxn, data: Json<Register
 pub async fn post_set_password(headers: Headers, data: Json<SetPasswordData>) -> Result<Json<Value>> {
     let data: SetPasswordData = data.0;
     let mut user = headers.user;
+
+    // Only an account that has never had a master password (an SSO/invite stub) may set one
+    // here; otherwise any session could replace the password and keys without knowing the
+    // current one. Matches Bitwarden's SetInitialMasterPassword / dani.
+    if user.private_key.is_some() || !user.password_hash.is_empty() {
+        err!("Account already initialized, cannot set password")
+    }
+
     let conn = DB.get().await.ise()?;
 
     // Check against the password hint setting here so if it fails, the user
@@ -2035,5 +2043,50 @@ mod tests {
         ];
         let rejected = client.post_form("/identity/connect/token", &stale).await;
         assert!(rejected.status >= 400, "old master password must not authenticate after rotation, got {}: {}", rejected.status, rejected.body);
+    }
+
+    // --- set-password is only for accounts without a master password ------------------
+
+    fn set_password_body(hash: &str) -> serde_json::Value {
+        json!({
+            "masterPasswordHash": hash,
+            "key": "0.newkey|mac",
+            "kdf": 0,
+            "kdfIterations": 600_000,
+            "keys": { "encryptedPrivateKey": "2.newpriv|mac", "publicKey": "newpub" },
+            "masterPasswordHint": null,
+            "orgIdentifier": "",
+        })
+    }
+
+    #[tokio::test]
+    async fn set_password_rejected_for_initialized_account() {
+        let mut client = TestClient::register_and_login().await;
+
+        let resp = client.post("/api/accounts/set-password", set_password_body("attacker-chosen-hash")).await;
+        resp.assert_status(400);
+        assert!(resp.body.contains("Account already initialized, cannot set password"), "{}", resp.body);
+
+        // The original master password still works.
+        client.login().await;
+    }
+
+    #[tokio::test]
+    async fn set_password_allowed_for_uninitialized_account() {
+        let mut client = TestClient::register_and_login().await;
+
+        // Turn the account into an SSO-style stub: no master password, no keys yet.
+        let conn = crate::db::DB.get().await.expect("db");
+        conn.execute("UPDATE users SET password_hash = ''::BYTEA, private_key = NULL WHERE uuid = $1", &[&client.user_id.unwrap()])
+            .await
+            .expect("strip password");
+        drop(conn);
+
+        client.post("/api/accounts/set-password", set_password_body("initial-hash")).await.assert_ok();
+
+        // Now initialized: a second call is refused, and the new password logs in.
+        client.post("/api/accounts/set-password", set_password_body("second-hash")).await.assert_status(400);
+        client.master_password_hash = "initial-hash".to_string();
+        client.login().await;
     }
 }
