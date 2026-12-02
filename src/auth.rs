@@ -2,6 +2,7 @@ use axol::{ConnectInfo, MatchedPath, prelude::*};
 use chrono::{Duration, Utc};
 use log::{error, warn};
 use once_cell::sync::Lazy;
+use std::collections::HashMap;
 
 use jsonwebtoken::{self, Algorithm, DecodingKey, EncodingKey, Header, errors::ErrorKind};
 use serde::Deserialize;
@@ -470,16 +471,11 @@ pub struct OrgHeaders {
     pub user: User,
     pub org_user_type: UserOrgType,
     pub org_user: UserOrganization,
-    // Handlers take the org id from their own `Path` extractor; kept here so the derived
-    // Manager/Admin/Owner headers can be built without re-parsing the path.
-    #[allow(dead_code)]
+    /// The organization the membership/role check was performed against. Handlers that also
+    /// take the org id from their own `Path` must verify it matches this (see
+    /// `api::core::organizations::check_org_id`).
     pub org_id: Uuid,
     pub ip: IpAddr,
-}
-
-#[derive(Deserialize)]
-struct OrgIdPath {
-    org_uuid: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -493,21 +489,22 @@ impl<'a> FromRequestParts<'a> for OrgHeaders {
     async fn from_request_parts(req: RequestPartsRef<'a>) -> Result<Self> {
         let headers = Headers::from_request_parts(req).await?;
 
-        // org_id is usually the second path param ("/organizations/<org_id>"),
-        // but there are cases where it is a query value.
-        // First check the path, if this is not a valid uuid, try the query values.
-
-        //TODO: this is error prone, and should be _deleted_! REFACTOR THIS AWAY!
-        let url_org_id: Option<Uuid> = {
-            let mut url_org_id = None;
-            if let Ok(path) = Path::<OrgIdPath>::from_request_parts(req).await {
-                url_org_id = Some(path.org_uuid);
+        // org_id is usually a path param ("/organizations/:org_uuid"), but a few routes
+        // (e.g. "/ciphers/import-organization") only carry it as the `organizationId` query value.
+        //
+        // The path is authoritative: whenever the route has an `org_uuid` segment the query is
+        // ignored entirely, so `?organizationId=` can never redirect the role check to a
+        // different org than the one the handler acts on (CVE-2025-24365, dani 952992c).
+        let path_params = Path::<HashMap<String, String>>::from_request_parts(req).await.map(|p| p.0).unwrap_or_default();
+        let url_org_id: Option<Uuid> = if let Some(raw) = path_params.get("org_uuid") {
+            match Uuid::parse_str(raw) {
+                Ok(org_id) => Some(org_id),
+                Err(_) => return Err(Error::bad_request("Invalid organization id")),
             }
-            if let Ok(query) = Query::<OrgIdQuery>::from_request_parts(req).await {
-                url_org_id = Some(query.organization_id);
-            }
-
-            url_org_id
+        } else if let Ok(Query(query)) = Query::<OrgIdQuery>::from_request_parts(req).await {
+            Some(query.organization_id)
+        } else {
+            None
         };
 
         match url_org_id {
@@ -548,6 +545,7 @@ pub struct OrgAdminHeaders {
     pub org_user_type: UserOrgType,
     pub client_version: Option<String>,
     pub ip: IpAddr,
+    pub org_id: Uuid,
 }
 
 #[async_trait::async_trait]
@@ -564,6 +562,7 @@ impl<'a> FromRequestParts<'a> for OrgAdminHeaders {
             org_user_type: headers.org_user_type,
             client_version,
             ip: headers.ip,
+            org_id: headers.org_id,
         })
     }
 }
@@ -615,6 +614,7 @@ pub struct ManagerHeaders {
     #[allow(dead_code)]
     pub org_user_type: UserOrgType,
     pub ip: IpAddr,
+    pub org_id: Uuid,
 }
 
 #[async_trait::async_trait]
@@ -628,7 +628,7 @@ impl<'a> FromRequestParts<'a> for ManagerHeaders {
         let Some(col_id) = get_col_id(req).await else {
             err!("Error getting the collection id");
         };
-        if Collection::find_by_uuid_and_user(&conn, col_id, headers.user.uuid).await?.is_none() {
+        if Collection::find_by_uuid_and_user(&conn, col_id, headers.user.uuid).await?.is_none_or(|c| c.organization_uuid != headers.org_id) {
             err!("Collection not found");
         }
         Ok(Self {
@@ -636,6 +636,7 @@ impl<'a> FromRequestParts<'a> for ManagerHeaders {
             user: headers.user,
             org_user_type: headers.org_user_type,
             ip: headers.ip,
+            org_id: headers.org_id,
         })
     }
 }
@@ -660,6 +661,7 @@ pub struct ManagerHeadersLoose {
     pub org_user: UserOrganization,
     pub org_user_type: UserOrgType,
     pub ip: IpAddr,
+    pub org_id: Uuid,
 }
 
 #[async_trait::async_trait]
@@ -675,6 +677,7 @@ impl<'a> FromRequestParts<'a> for ManagerHeadersLoose {
             org_user: headers.org_user,
             org_user_type: headers.org_user_type,
             ip: headers.ip,
+            org_id: headers.org_id,
         })
     }
 }
@@ -692,7 +695,7 @@ impl From<ManagerHeadersLoose> for Headers {
 impl ManagerHeaders {
     pub async fn from_loose(h: ManagerHeadersLoose, collections: &[Uuid], conn: &Conn) -> Result<ManagerHeaders> {
         for col_id in collections {
-            if Collection::find_by_uuid_and_user(conn, *col_id, h.user.uuid).await?.is_none() {
+            if Collection::find_by_uuid_and_user(conn, *col_id, h.user.uuid).await?.is_none_or(|c| c.organization_uuid != h.org_id) {
                 err!("Collection not found");
             }
         }
@@ -702,6 +705,7 @@ impl ManagerHeaders {
             user: h.user,
             org_user_type: h.org_user_type,
             ip: h.ip,
+            org_id: h.org_id,
         })
     }
 }
@@ -710,6 +714,7 @@ pub struct OrgOwnerHeaders {
     pub device: Device,
     pub user: User,
     pub ip: IpAddr,
+    pub org_id: Uuid,
 }
 
 #[async_trait::async_trait]
@@ -723,6 +728,7 @@ impl<'a> FromRequestParts<'a> for OrgOwnerHeaders {
             device: headers.device,
             user: headers.user,
             ip: headers.ip,
+            org_id: headers.org_id,
         })
     }
 }

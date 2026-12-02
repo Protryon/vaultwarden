@@ -106,6 +106,15 @@ pub fn route(router: Router) -> Router {
         .get("/organizations/:org_uuid/billing/vnext/warnings", get_billing_warnings)
 }
 
+/// The org-scoped header extractors authorize against one organization id; handlers that take the
+/// org id from their own `Path` must act on that same organization (CVE-2025-24365).
+fn check_org_id(org_uuid: Uuid, headers_org_id: Uuid) -> Result<()> {
+    if org_uuid != headers_org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+    Ok(())
+}
+
 #[allow(unused_variables)]
 async fn get_billing_warnings(Path(org_uuid): Path<Uuid>, _headers: Headers) -> Json<Value> {
     // Prevent a 404 error, which also causes Javascript errors in newer web-vault clients.
@@ -205,6 +214,7 @@ async fn create_organization(conn: AutoTxn, headers: Headers, data: Json<OrgData
 }
 
 async fn delete_organization(Path(org_uuid): Path<Uuid>, headers: OrgOwnerHeaders, data: Json<PasswordData>) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: PasswordData = data.0;
 
     headers.user.check_valid_password_data(&data)?;
@@ -234,7 +244,8 @@ async fn leave_organization(Path(org_uuid): Path<Uuid>, headers: Headers) -> Res
     }
 }
 
-async fn get_organization(Path(org_uuid): Path<Uuid>, _headers: OrgOwnerHeaders) -> Result<Json<Value>> {
+async fn get_organization(Path(org_uuid): Path<Uuid>, headers: OrgOwnerHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     match Organization::get(&conn, org_uuid).await? {
@@ -244,6 +255,7 @@ async fn get_organization(Path(org_uuid): Path<Uuid>, _headers: OrgOwnerHeaders)
 }
 
 async fn post_organization(Path(org_uuid): Path<Uuid>, headers: OrgOwnerHeaders, data: Json<OrganizationUpdateData>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     let data: OrganizationUpdateData = data.0;
@@ -292,7 +304,8 @@ async fn get_auto_enroll_status(Path(path): Path<IdentifierPath>) -> Result<Json
     })))
 }
 
-async fn get_org_collections(Path(org_uuid): Path<Uuid>, _headers: ManagerHeadersLoose) -> Result<Json<Value>> {
+async fn get_org_collections(Path(org_uuid): Path<Uuid>, headers: ManagerHeadersLoose) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     Ok(Json(json!({
@@ -303,6 +316,7 @@ async fn get_org_collections(Path(org_uuid): Path<Uuid>, _headers: ManagerHeader
 }
 
 async fn get_org_collections_details(Path(org_uuid): Path<Uuid>, headers: ManagerHeadersLoose) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let mut data = Vec::new();
     let conn = DB.get().await.ise()?;
 
@@ -370,6 +384,7 @@ async fn post_organization_collections(
     headers: ManagerHeadersLoose,
     data: Json<NewCollectionData>,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: NewCollectionData = data.0;
 
     let org = match Organization::get(&conn, org_uuid).await? {
@@ -441,6 +456,7 @@ async fn post_organization_collection_update(
     headers: ManagerHeaders,
     data: Json<NewCollectionData>,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: NewCollectionData = data.0;
 
     let org = match Organization::get(&conn, org_uuid).await? {
@@ -499,8 +515,9 @@ async fn delete_organization_collection_user(
         col_id,
         user_id,
     }): Path<OrgColUserId>,
-    _headers: OrgAdminHeaders,
+    headers: OrgAdminHeaders,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     let collection = match Collection::get(&conn, col_id).await? {
@@ -546,6 +563,7 @@ async fn delete_organization_collection(
     }): Path<OrgColId>,
     headers: ManagerHeaders,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     _delete_organization_collection(org_uuid, col_id, &headers, &conn).await
 }
@@ -566,6 +584,7 @@ async fn post_organization_collection_delete(
     headers: ManagerHeaders,
     _data: Json<DeleteCollectionData>,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     _delete_organization_collection(org_uuid, col_id, &headers, &conn).await
 }
@@ -578,6 +597,7 @@ struct BulkCollectionIds {
 }
 
 async fn bulk_delete_organization_collections(Path(org_uuid): Path<Uuid>, headers: ManagerHeadersLoose, data: Json<BulkCollectionIds>) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: BulkCollectionIds = data.0;
     if org_uuid != data.organization_id {
         err!("OrganizationId mismatch");
@@ -601,6 +621,7 @@ async fn get_org_collection_detail(
     }): Path<OrgColId>,
     headers: ManagerHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     match Collection::find_by_uuid_and_user(&conn, col_id, headers.user.uuid).await? {
@@ -659,8 +680,9 @@ async fn get_collection_users(
         org_uuid,
         col_id,
     }): Path<OrgColId>,
-    _headers: ManagerHeaders,
+    headers: ManagerHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     // Get org and collection, check that collection is from org
     let conn = DB.get().await.ise()?;
 
@@ -687,9 +709,10 @@ async fn put_collection_users(
         org_uuid,
         col_id,
     }): Path<OrgColId>,
-    _headers: ManagerHeaders,
+    headers: ManagerHeaders,
     data: Json<Vec<CollectionData>>,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     // Get org and collection, check that collection is from org
     if Collection::find_by_uuid_and_org(&conn, col_id, org_uuid).await?.is_none() {
         err!("Collection not found in Organization")
@@ -754,7 +777,8 @@ struct GetOrgUserData {
     include_groups: Option<bool>,
 }
 
-async fn get_org_users(Query(data): Query<GetOrgUserData>, Path(org_uuid): Path<Uuid>, _headers: ManagerHeadersLoose) -> Result<Json<Value>> {
+async fn get_org_users(Query(data): Query<GetOrgUserData>, Path(org_uuid): Path<Uuid>, headers: ManagerHeadersLoose) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let mut users_json = Vec::new();
     let conn = DB.get().await.ise()?;
 
@@ -769,7 +793,8 @@ async fn get_org_users(Query(data): Query<GetOrgUserData>, Path(org_uuid): Path<
     })))
 }
 
-async fn post_org_keys(Path(org_uuid): Path<Uuid>, _headers: OrgAdminHeaders, data: Json<OrgKeyData>) -> Result<Json<Value>> {
+async fn post_org_keys(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<OrgKeyData>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: OrgKeyData = data.0;
     let conn = DB.get().await.ise()?;
 
@@ -818,6 +843,7 @@ struct InviteData {
 }
 
 async fn send_invite(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<InviteData>) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: InviteData = data.0;
 
     if data.r#type != UserOrgType::User && headers.org_user_type != UserOrgType::Owner {
@@ -911,6 +937,7 @@ async fn send_invite(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdmi
 }
 
 async fn bulk_reinvite_user(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<OrgBulkIds>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: OrgBulkIds = data.0;
     let conn = DB.get().await.ise()?;
 
@@ -944,6 +971,7 @@ async fn reinvite_user(
     }): Path<OrgUserId>,
     headers: OrgAdminHeaders,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     _reinvite_user(org_uuid, user_id, &headers.user.email, &conn).await
 }
@@ -1075,6 +1103,7 @@ async fn accept_invite(
 }
 
 async fn bulk_confirm_invite(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<Value>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data = data.0;
     let conn = DB.get().await.ise()?;
 
@@ -1119,6 +1148,7 @@ async fn confirm_invite(
     headers: OrgAdminHeaders,
     data: Json<Value>,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data = data.0;
     let user_key = data["Key"].as_str().unwrap_or_default();
     let conn = DB.get().await.ise()?;
@@ -1189,9 +1219,10 @@ async fn get_user(
         org_uuid,
         user_id,
     }): Path<OrgUserId>,
-    _headers: OrgAdminHeaders,
+    headers: OrgAdminHeaders,
     Query(data): Query<GetOrgUserData>,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     let user = match UserOrganization::get(&conn, user_id, org_uuid).await? {
@@ -1225,6 +1256,7 @@ async fn edit_user(
     headers: OrgAdminHeaders,
     data: Json<EditUserData>,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: EditUserData = data.0;
 
     let mut user_to_edit = match UserOrganization::get(&conn, user_id, org_uuid).await? {
@@ -1310,6 +1342,7 @@ async fn edit_user(
 }
 
 async fn bulk_delete_user(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<OrgBulkIds>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: OrgBulkIds = data.0;
 
     let mut bulk_response = Vec::new();
@@ -1347,6 +1380,7 @@ async fn bulk_delete_user(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, 
 }
 
 async fn delete_user(path: Path<OrgUserId>, headers: OrgAdminHeaders) -> Result<()> {
+    check_org_id(path.org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     _delete_user(path, &headers, &conn).await
 }
@@ -1385,7 +1419,8 @@ async fn _delete_user(
     user_to_delete.delete(conn).await
 }
 
-async fn bulk_public_keys(conn: AutoTxn, Path(org_uuid): Path<Uuid>, _headers: OrgAdminHeaders, data: Json<OrgBulkIds>) -> Result<Json<Value>> {
+async fn bulk_public_keys(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<OrgBulkIds>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data: OrgBulkIds = data.0;
 
     let mut bulk_response = Vec::new();
@@ -1440,6 +1475,7 @@ struct RelationsData {
 }
 
 async fn post_org_import(mut conn: AutoTxn, Query(query): Query<OrgIdData>, headers: OrgAdminHeaders, data: Json<ImportData>) -> Result<()> {
+    check_org_id(query.organization_id, headers.org_id)?;
     let data: ImportData = data.0;
     let org_uuid = query.organization_id;
 
@@ -1490,7 +1526,8 @@ async fn post_org_import(mut conn: AutoTxn, Query(query): Query<OrgIdData>, head
     Ok(())
 }
 
-async fn list_policies(Path(org_uuid): Path<Uuid>, _headers: OrgAdminHeaders) -> Result<Json<Value>> {
+async fn list_policies(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     let policies = OrganizationPolicy::find_by_org(&conn, org_uuid).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrganizationPolicy::to_json).collect();
@@ -1538,7 +1575,8 @@ struct UserIdQuery {
 }
 
 //TODO: check authorization on this endpoint
-async fn list_policies_invited_user(_headers: OrgAdminHeaders, Path(org_uuid): Path<Uuid>, Query(user_id): Query<UserIdQuery>) -> Result<Json<Value>> {
+async fn list_policies_invited_user(headers: OrgAdminHeaders, Path(org_uuid): Path<Uuid>, Query(user_id): Query<UserIdQuery>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     if UserOrganization::get(&conn, user_id.user_id, org_uuid).await?.is_none() {
@@ -1566,8 +1604,9 @@ async fn get_policy(
         org_uuid,
         pol_type,
     }): Path<OrgPolicy>,
-    _headers: OrgAdminHeaders,
+    headers: OrgAdminHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     let policy = match OrganizationPolicy::find_by_org_and_type(&conn, org_uuid, pol_type).await? {
@@ -1594,6 +1633,7 @@ async fn put_policy(
     headers: OrgAdminHeaders,
     Json(data): Json<PolicyData>,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     // When enabling the TwoFactorAuthentication policy, remove this org's members that do have 2FA
     if pol_type == OrgPolicyType::TwoFactorAuthentication && data.enabled {
         for member in UserOrganization::find_by_org(&conn, org_uuid).await?.into_iter() {
@@ -1748,6 +1788,7 @@ struct OrgImportData {
 
 //TODO: remove all data.0 stuff
 async fn import(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<OrgImportData>) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data = data.0;
 
     // TODO: Currently we aren't storing the externalId's anywhere, so we also don't have a way
@@ -1844,6 +1885,7 @@ async fn import(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHead
 }
 
 async fn bulk_revoke_organization_user(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<Value>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data = data.0;
 
     let mut bulk_response = Vec::new();
@@ -1888,6 +1930,7 @@ async fn revoke_organization_user(
     }): Path<OrgUserId>,
     headers: OrgAdminHeaders,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     _revoke_organization_user(org_uuid, user_id, &headers, &conn).await
 }
@@ -1919,6 +1962,7 @@ async fn _revoke_organization_user(org_uuid: Uuid, user_id: Uuid, headers: &OrgA
 }
 
 async fn bulk_restore_organization_user(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<Value>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let data = data.0;
 
     let mut bulk_response = Vec::new();
@@ -1963,6 +2007,7 @@ async fn restore_organization_user(
     }): Path<OrgUserId>,
     headers: OrgAdminHeaders,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     _restore_organization_user(org_uuid, user_id, &headers, &conn).await
 }
@@ -2003,7 +2048,8 @@ async fn _restore_organization_user(org_uuid: Uuid, user_id: Uuid, headers: &Org
     Ok(())
 }
 
-async fn get_groups(Path(org_uuid): Path<Uuid>, _headers: ManagerHeadersLoose) -> Result<Json<Value>> {
+async fn get_groups(Path(org_uuid): Path<Uuid>, headers: ManagerHeadersLoose) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let groups: Vec<Value> = if CONFIG.advanced.org_groups_enabled {
         let conn = DB.get().await.ise()?;
 
@@ -2097,6 +2143,7 @@ impl SelectionReadOnly {
 }
 
 async fn post_groups(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<GroupRequest>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2135,6 +2182,7 @@ async fn put_group(
     headers: OrgAdminHeaders,
     data: Json<GroupRequest>,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2194,8 +2242,9 @@ async fn get_group_details(
         org_uuid,
         group_id,
     }): Path<OrgGroupId>,
-    _headers: OrgAdminHeaders,
+    headers: OrgAdminHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2227,6 +2276,7 @@ async fn delete_group(
     }): Path<OrgGroupId>,
     headers: OrgAdminHeaders,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2236,6 +2286,7 @@ async fn delete_group(
 }
 
 async fn bulk_delete_groups(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<OrgBulkIds>) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2254,8 +2305,9 @@ async fn get_group(
         org_uuid,
         group_id,
     }): Path<OrgGroupId>,
-    _headers: OrgAdminHeaders,
+    headers: OrgAdminHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2274,8 +2326,9 @@ async fn get_group_users(
         org_uuid,
         group_id,
     }): Path<OrgGroupId>,
-    _headers: OrgAdminHeaders,
+    headers: OrgAdminHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2300,6 +2353,7 @@ async fn put_group_users(
     headers: OrgAdminHeaders,
     data: Json<Vec<Uuid>>,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2330,8 +2384,9 @@ async fn get_user_groups(
         org_uuid,
         user_id,
     }): Path<OrgUserId>,
-    _headers: OrgAdminHeaders,
+    headers: OrgAdminHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2362,6 +2417,7 @@ async fn put_user_groups(
     headers: OrgAdminHeaders,
     data: Json<OrganizationUserUpdateGroupsRequest>,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2402,6 +2458,7 @@ async fn delete_group_user(
     }): Path<OrgGroupUserId>,
     headers: OrgAdminHeaders,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     if !CONFIG.advanced.org_groups_enabled {
         err!("Group support is disabled");
     }
@@ -2458,6 +2515,7 @@ async fn put_reset_password(
     headers: OrgAdminHeaders,
     data: Json<OrganizationUserResetPasswordRequest>,
 ) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     let org = match Organization::get(&conn, org_uuid).await? {
@@ -2512,6 +2570,7 @@ async fn get_reset_password_details(
     }): Path<OrgUserId>,
     headers: OrgAdminHeaders,
 ) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
     let org = match Organization::get(&conn, org_uuid).await? {
@@ -2626,6 +2685,7 @@ async fn put_reset_password_enrollment(
 //       We need to convert all keys so they have the first character to be a lowercase.
 //       Else the export will be just an empty JSON file.
 async fn get_org_export(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     use semver::{Version, VersionReq};
 
     // Since version v2023.1.0 the format of the export is different.
@@ -2698,10 +2758,12 @@ async fn _api_key(org_uuid: Uuid, rotate: bool, headers: OrgAdminHeaders, data: 
 }
 
 async fn api_key(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<PasswordData>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     _api_key(org_uuid, false, headers, data.0).await
 }
 
 async fn rotate_api_key(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<PasswordData>) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
     _api_key(org_uuid, true, headers, data.0).await
 }
 
@@ -3400,5 +3462,47 @@ mod tests {
         assert_eq!(bulk.json()["object"], "list");
         let err = bulk.json()["data"].as_array().unwrap()[0]["error"].as_str().unwrap_or("").to_string();
         assert!(!err.is_empty(), "bulk reinvite should carry a per-user error: {}", bulk.body);
+    }
+
+    // --- CVE-2025-24365: the org id in the path is authoritative -------------------
+
+    #[tokio::test]
+    async fn query_org_id_cannot_override_path_org_id() {
+        // The attacker owns org A; the victim owns org B, which the attacker is not part of.
+        let attacker = TestClient::register_and_login().await;
+        let victim = TestClient::register_and_login().await;
+        let org_a = attacker.create_org("Attacker").await["id"].as_str().unwrap().to_string();
+        let org_b = victim.create_org("Victim").await["id"].as_str().unwrap().to_string();
+
+        // A role check against A must not authorize acting on B.
+        let users = attacker.get(&format!("/api/organizations/{org_b}/users?organizationId={org_a}")).await;
+        assert!(users.status >= 400, "query org id must not override the path org id: {} {}", users.status, users.body);
+
+        let del = attacker
+            .delete_json(&format!("/api/organizations/{org_b}?organizationId={org_a}"), json!({ "masterPasswordHash": attacker.master_password_hash }))
+            .await;
+        assert!(del.status >= 400, "cross-org delete must be rejected: {} {}", del.status, del.body);
+
+        // Org B still exists and is untouched.
+        victim.get(&format!("/api/organizations/{org_b}")).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn org_import_uses_query_org_id() {
+        // `/ciphers/import-organization` has no org path segment, so the query value is used.
+        let owner = TestClient::register_and_login().await;
+        let outsider = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Importer").await["id"].as_str().unwrap().to_string();
+
+        let body = json!({ "ciphers": [], "collections": [{ "name": "2.imported|mac", "groups": [], "users": [] }], "collectionRelationships": [] });
+        owner.post(&format!("/api/ciphers/import-organization?organizationId={org_id}"), body.clone()).await.assert_ok();
+
+        let cols = owner.get(&format!("/api/organizations/{org_id}/collections")).await;
+        cols.assert_ok();
+        assert_eq!(cols.json()["data"].as_array().unwrap().len(), 2, "import should add a collection: {}", cols.body);
+
+        // A non-member can't import into the org.
+        let resp = outsider.post(&format!("/api/ciphers/import-organization?organizationId={org_id}"), body).await;
+        assert!(resp.status >= 400, "non-member import must be rejected: {} {}", resp.status, resp.body);
     }
 }

@@ -20,7 +20,10 @@ pub struct EventRange {
 }
 
 // Upstream: https://github.com/bitwarden/server/blob/9ecf69d9cabce732cf2c57976dd9afa5728578fb/src/Api/Controllers/EventsController.cs#LL84C35-L84C41
-pub async fn get_org_events(Path(org_uuid): Path<Uuid>, Query(data): Query<EventRange>, _headers: OrgAdminHeaders) -> Result<Json<Value>> {
+pub async fn get_org_events(Path(org_uuid): Path<Uuid>, Query(data): Query<EventRange>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
+    if org_uuid != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
     // Return an empty vec when we org events are disabled.
     // This prevents client errors
     let events_json: Vec<Value> = if !CONFIG.settings.org_events_enabled {
@@ -76,7 +79,10 @@ pub struct GetUserEventsQuery {
     user_id: Uuid,
 }
 
-pub async fn get_user_events(Path(path): Path<GetUserEventsQuery>, Query(data): Query<EventRange>, _headers: OrgAdminHeaders) -> Result<Json<Value>> {
+pub async fn get_user_events(Path(path): Path<GetUserEventsQuery>, Query(data): Query<EventRange>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
+    if path.org_uuid != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
     // Return an empty vec when we org events are disabled.
     // This prevents client errors
     let events_json: Vec<Value> = if !CONFIG.settings.org_events_enabled {
