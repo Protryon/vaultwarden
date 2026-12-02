@@ -115,6 +115,39 @@ fn check_org_id(org_uuid: Uuid, headers_org_id: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// Reject any collection id that doesn't belong to `org_uuid` (CVE-2024-56335).
+async fn validate_org_collections(conn: &Conn, org_uuid: Uuid, ids: impl IntoIterator<Item = Uuid>) -> Result<()> {
+    let org_collections: HashSet<Uuid> = Collection::find_by_organization(conn, org_uuid).await?.into_iter().map(|c| c.uuid).collect();
+    for id in ids {
+        if !org_collections.contains(&id) {
+            err!("Invalid collection", format!("Collection {id} does not belong to organization {org_uuid}!"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject any group id that doesn't belong to `org_uuid`.
+async fn validate_org_groups(conn: &Conn, org_uuid: Uuid, ids: impl IntoIterator<Item = Uuid>) -> Result<()> {
+    let org_groups: HashSet<Uuid> = Group::find_by_organization(conn, org_uuid).await?.into_iter().map(|g| g.uuid).collect();
+    for id in ids {
+        if !org_groups.contains(&id) {
+            err!("Invalid group", format!("Group {id} does not belong to organization {org_uuid}!"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject any member (user) id without a membership in `org_uuid` (CVE-2024-56335).
+async fn validate_org_members(conn: &Conn, org_uuid: Uuid, ids: impl IntoIterator<Item = Uuid>) -> Result<()> {
+    let org_members: HashSet<Uuid> = UserOrganization::find_by_org(conn, org_uuid).await?.into_iter().map(|m| m.user_uuid).collect();
+    for id in ids {
+        if !org_members.contains(&id) {
+            err!("Invalid member", format!("Member {id} does not belong to organization {org_uuid}!"));
+        }
+    }
+    Ok(())
+}
+
 #[allow(unused_variables)]
 async fn get_billing_warnings(Path(org_uuid): Path<Uuid>, _headers: Headers) -> Json<Value> {
     // Prevent a 404 error, which also causes Javascript errors in newer web-vault clients.
@@ -386,6 +419,7 @@ async fn post_organization_collections(
 ) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
     let data: NewCollectionData = data.0;
+    validate_org_groups(&conn, org_uuid, data.groups.iter().map(|g| g.id)).await?;
 
     let org = match Organization::get(&conn, org_uuid).await? {
         Some(organization) => organization,
@@ -458,6 +492,7 @@ async fn post_organization_collection_update(
 ) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
     let data: NewCollectionData = data.0;
+    validate_org_groups(&conn, org_uuid, data.groups.iter().map(|g| g.id)).await?;
 
     let org = match Organization::get(&conn, org_uuid).await? {
         Some(organization) => organization,
@@ -849,6 +884,10 @@ async fn send_invite(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdmi
     if data.r#type != UserOrgType::User && headers.org_user_type != UserOrgType::Owner {
         err!("Only Owners can invite Managers, Admins or Owners")
     }
+
+    // Validate up front so a bad id can't leave a half-processed invite batch behind.
+    validate_org_collections(&conn, org_uuid, data.collections.iter().flatten().map(|c| c.id)).await?;
+    validate_org_groups(&conn, org_uuid, data.groups.iter().copied()).await?;
 
     for email in data.emails.iter() {
         let email = email.to_lowercase();
@@ -1258,6 +1297,7 @@ async fn edit_user(
 ) -> Result<()> {
     check_org_id(org_uuid, headers.org_id)?;
     let data: EditUserData = data.0;
+    validate_org_groups(&conn, org_uuid, data.groups.iter().flatten().copied()).await?;
 
     let mut user_to_edit = match UserOrganization::get(&conn, user_id, org_uuid).await? {
         Some(user) => user,
@@ -2102,6 +2142,13 @@ impl GroupRequest {
             _ => err!("Could not update group, because access_all has no value!"),
         }
     }
+
+    /// Validate that all the collections and members belong to the provided organization
+    /// (dani's `GroupRequest::validate`, CVE-2024-56335).
+    pub async fn validate(&self, org_uuid: Uuid, conn: &Conn) -> Result<()> {
+        validate_org_collections(conn, org_uuid, self.collections.iter().map(|c| c.id)).await?;
+        validate_org_members(conn, org_uuid, self.users.iter().copied()).await
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2149,6 +2196,7 @@ async fn post_groups(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdmi
     }
 
     let group_request = data.0;
+    group_request.validate(org_uuid, &conn).await?;
     let group = group_request.to_group(org_uuid)?;
 
     let group_uuid = group.uuid;
@@ -2187,12 +2235,13 @@ async fn put_group(
         err!("Group support is disabled");
     }
 
-    let group = match Group::get(&conn, group_id).await? {
+    let group = match Group::get_for_org(&conn, group_id, org_uuid).await? {
         Some(group) => group,
         None => err!("Group not found"),
     };
 
     let group_request = data.0;
+    group_request.validate(org_uuid, &conn).await?;
     let updated_group = group_request.update_group(group)?;
 
     CollectionGroup::delete_all_by_group(&conn, group_id).await?;
@@ -2363,9 +2412,11 @@ async fn put_group_users(
         _ => err!("Group could not be found!"),
     };
 
+    let assigned_user_ids = data.0;
+    validate_org_members(&conn, org_uuid, assigned_user_ids.iter().copied()).await?;
+
     GroupUser::delete_all_by_group(&conn, group_id).await?;
 
-    let assigned_user_ids = data.0;
     for assigned_user_id in assigned_user_ids {
         let user_entry = GroupUser::new(group_id, assigned_user_id);
         user_entry.save(&conn).await?;
@@ -3577,5 +3628,96 @@ mod tests {
         owner.put(&format!("/api/organizations/{org_id}/users/{alice_id}"), edit).await.assert_ok();
 
         bob.get(&format!("/api/ciphers/{cipher_id}")).await.assert_ok();
+    }
+
+    // --- CVE-2024-56335: group members/collections must belong to the org ----------
+
+    async fn post_group_req(client: &TestClient, org_id: &str, cols: &[&str], users: &[uuid::Uuid]) -> crate::test_harness::TestResponse {
+        let collections: Vec<serde_json::Value> = cols.iter().map(|c| json!({ "id": c, "readOnly": false, "hidePasswords": false })).collect();
+        let body = json!({ "name": "group", "accessAll": false, "externalId": null, "collections": collections, "users": users });
+        client.post(&format!("/api/organizations/{org_id}/groups"), body).await
+    }
+
+    #[tokio::test]
+    async fn group_rejects_foreign_collections_and_members() {
+        let attacker = TestClient::register_and_login().await;
+        let victim = TestClient::register_and_login().await;
+        let org_a = attacker.create_org("A").await["id"].as_str().unwrap().to_string();
+        let org_b = victim.create_org("B").await["id"].as_str().unwrap().to_string();
+        let col_a = attacker.create_org_collection(&org_a, "2.a|mac").await;
+        let col_b = victim.create_org_collection(&org_b, "2.b|mac").await;
+        let cipher_b = victim.create_org_cipher(&org_b, &col_b, "2.secret|mac").await["id"].as_str().unwrap().to_string();
+        let attacker_id = attacker.user_id.unwrap();
+        let victim_id = victim.user_id.unwrap();
+
+        // Valid group: own collection + own member.
+        post_group_req(&attacker, &org_a, &[&col_a], &[attacker_id]).await.assert_ok();
+
+        // Another org's collection is rejected...
+        let resp = post_group_req(&attacker, &org_a, &[&col_b], &[attacker_id]).await;
+        assert!(resp.status >= 400, "foreign collection must be rejected: {} {}", resp.status, resp.body);
+        // ...and so is a user who isn't a member of the org.
+        let resp = post_group_req(&attacker, &org_a, &[&col_a], &[victim_id]).await;
+        assert!(resp.status >= 400, "non-member must be rejected: {} {}", resp.status, resp.body);
+
+        // The attacker never gains access to org B's cipher.
+        let resp = attacker.get(&format!("/api/ciphers/{cipher_b}")).await;
+        assert!(resp.status >= 400, "{} {}", resp.status, resp.body);
+    }
+
+    #[tokio::test]
+    async fn put_group_is_scoped_to_org() {
+        let attacker = TestClient::register_and_login().await;
+        let victim = TestClient::register_and_login().await;
+        let org_a = attacker.create_org("A").await["id"].as_str().unwrap().to_string();
+        let org_b = victim.create_org("B").await["id"].as_str().unwrap().to_string();
+        let col_b = victim.create_org_collection(&org_b, "2.b|mac").await;
+        let group_b = post_group_req(&victim, &org_b, &[&col_b], &[victim.user_id.unwrap()]).await.json()["id"].as_str().unwrap().to_string();
+
+        // Editing B's group through org A's path (where the attacker is Owner) is refused.
+        let body = json!({ "name": "pwned", "accessAll": true, "externalId": null, "collections": [], "users": [attacker.user_id.unwrap()] });
+        let resp = attacker.put(&format!("/api/organizations/{org_a}/groups/{group_b}"), body).await;
+        assert!(resp.status >= 400, "foreign group edit must be rejected: {} {}", resp.status, resp.body);
+
+        let users = victim.get(&format!("/api/organizations/{org_b}/groups/{group_b}/users")).await;
+        users.assert_ok();
+        assert_eq!(users.json(), json!([victim.user_id.unwrap()]), "victim's group must be untouched");
+        let group = victim.get(&format!("/api/organizations/{org_b}/groups/{group_b}")).await;
+        assert_eq!(group.json()["name"], "group");
+    }
+
+    #[tokio::test]
+    async fn put_group_users_rejects_non_members() {
+        let owner = TestClient::register_and_login().await;
+        let outsider = TestClient::register_and_login().await;
+        let org_id = owner.create_org("A").await["id"].as_str().unwrap().to_string();
+        let group = post_group_req(&owner, &org_id, &[], &[]).await.json()["id"].as_str().unwrap().to_string();
+
+        let resp = owner.put(&format!("/api/organizations/{org_id}/groups/{group}/users"), json!([outsider.user_id.unwrap()])).await;
+        assert!(resp.status >= 400, "non-member must be rejected: {} {}", resp.status, resp.body);
+
+        owner.put(&format!("/api/organizations/{org_id}/groups/{group}/users"), json!([owner.user_id.unwrap()])).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn invite_and_edit_member_reject_foreign_groups() {
+        let attacker = TestClient::register_and_login().await;
+        let victim = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_a = attacker.create_org("A").await["id"].as_str().unwrap().to_string();
+        let org_b = victim.create_org("B").await["id"].as_str().unwrap().to_string();
+        let group_b = post_group_req(&victim, &org_b, &[], &[]).await.json()["id"].as_str().unwrap().to_string();
+
+        let invite = json!({ "emails": [member.email], "type": 2, "accessAll": false, "groups": [group_b], "collections": [] });
+        let resp = attacker.post(&format!("/api/organizations/{org_a}/users/invite"), invite).await;
+        assert!(resp.status >= 400, "invite with foreign group must be rejected: {} {}", resp.status, resp.body);
+
+        let member_id = attacker.add_org_member_scoped(&org_a, &member, &[]).await;
+        let edit = json!({ "type": 2, "accessAll": false, "groups": [group_b], "collections": [] });
+        let resp = attacker.put(&format!("/api/organizations/{org_a}/users/{member_id}"), edit).await;
+        assert!(resp.status >= 400, "edit with foreign group must be rejected: {} {}", resp.status, resp.body);
+
+        let users = victim.get(&format!("/api/organizations/{org_b}/groups/{group_b}/users")).await;
+        assert_eq!(users.json(), json!([]), "foreign group must stay empty");
     }
 }

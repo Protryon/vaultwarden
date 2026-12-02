@@ -210,16 +210,12 @@ impl Group {
         Ok(conn.query_one(r"SELECT count(1) FROM groups WHERE organization_uuid = $1", &[&organization_uuid]).await.ise()?.get(0))
     }
 
-    pub async fn get(conn: &Conn, uuid: Uuid) -> Result<Option<Self>> {
-        Ok(conn.query_opt(r"SELECT * FROM groups WHERE uuid = $1", &[&uuid]).await.ise()?.map(Into::into))
-    }
-
     pub async fn get_for_org(conn: &Conn, uuid: Uuid, organization_uuid: Uuid) -> Result<Option<Self>> {
         Ok(conn.query_opt(r"SELECT * FROM groups WHERE uuid = $1 AND organization_uuid = $2", &[&uuid, &organization_uuid]).await.ise()?.map(Into::into))
     }
 
-    pub async fn find_by_external_id(conn: &Conn, id: &str) -> Result<Option<Self>> {
-        Ok(conn.query_opt(r"SELECT * FROM groups WHERE external_id = $1", &[&id]).await.ise()?.map(Into::into))
+    pub async fn find_by_external_id_and_org(conn: &Conn, id: &str, organization_uuid: Uuid) -> Result<Option<Self>> {
+        Ok(conn.query_opt(r"SELECT * FROM groups WHERE external_id = $1 AND organization_uuid = $2", &[&id, &organization_uuid]).await.ise()?.map(Into::into))
     }
 
     pub async fn delete(&self, conn: &Conn) -> Result<()> {

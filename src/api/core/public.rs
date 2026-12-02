@@ -102,7 +102,7 @@ pub async fn ldap_import(conn: AutoTxn, token: PublicToken, data: Json<OrgImport
 
     if CONFIG.advanced.org_groups_enabled {
         for group_data in &data.groups {
-            let group_uuid = match Group::find_by_external_id(&conn, &group_data.external_id).await? {
+            let group_uuid = match Group::find_by_external_id_and_org(&conn, &group_data.external_id, org_id).await? {
                 Some(group) => group.uuid,
                 None => {
                     let mut group = Group::new(org_id, group_data.name.clone(), false, Some(group_data.external_id.clone()));
