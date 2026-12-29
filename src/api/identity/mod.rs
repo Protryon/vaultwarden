@@ -852,8 +852,9 @@ async fn json_err_twofactor(providers: &[TwoFactorType], user_uuid: Uuid, data: 
                     None => err!("No twofactor email registered"),
                 };
 
-                // Send email immediately if email is the only 2FA option
-                if providers.len() == 1 {
+                // Clients ask for the email themselves, and a second one would invalidate the code of the first.
+                // Without a password we can't tell in `send_email_login` who is asking, so it is sent right away.
+                if providers.len() == 1 && (data.grant_type != "password" || data.auth_request.is_some()) {
                     _tf::email::send_token(user_uuid, conn).await?
                 }
 

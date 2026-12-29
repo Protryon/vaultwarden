@@ -66,6 +66,7 @@ pub fn route(router: Router) -> Router {
         .post("/organizations/:org_uuid/users/:user_id/delete", delete_user)
         .post("/organizations/:org_uuid/users/public-keys", bulk_public_keys)
         .post("/ciphers/import-organization", post_org_import)
+        .get("/organizations/:org_uuid/domain", get_claimed_domains)
         .get("/organizations/:org_uuid/policies", list_policies)
         .get("/organizations/:org_uuid/policies/token", list_policies_token)
         .get("/organizations/:org_uuid/policies/invited-user", list_policies_invited_user)
@@ -1963,6 +1964,12 @@ async fn get_plans() -> Json<Value> {
         }],
         "continuationToken": null
     }))
+}
+
+// We can't claim domains, but the policies page asks for them.
+async fn get_claimed_domains(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
+    Ok(Json(_empty_data_json()))
 }
 
 async fn get_plans_tax_rates(_headers: Headers) -> Json<Value> {
@@ -4370,11 +4377,15 @@ mod tests {
         let owner = TestClient::register_and_login().await;
         let org_id = owner.create_org("Policies").await["id"].as_str().unwrap().to_string();
         let url = format!("/api/organizations/{org_id}/policies/8");
+        assert_eq!(owner.get(&format!("/api/organizations/{org_id}/domain")).await.json()["data"], json!([]));
 
         let wrapped = json!({ "policy": { "enabled": true, "data": { "autoEnrollEnabled": true } }, "metadata": null });
         owner.put(&url, wrapped).await.assert_ok();
         let policy = owner.get(&url).await.json();
         assert_eq!((&policy["enabled"], &policy["data"]["autoEnrollEnabled"]), (&json!(true), &json!(true)));
+        // The web vault fails on any policy without one.
+        let sync = owner.get("/api/sync").await.json();
+        assert!(sync["policies"].as_array().unwrap().iter().all(|p| p["revisionDate"].is_string()), "{}", sync["policies"]);
 
         owner.put(&url, json!({ "enabled": false, "data": null })).await.assert_ok();
         assert_eq!(owner.get(&url).await.json()["enabled"], false);

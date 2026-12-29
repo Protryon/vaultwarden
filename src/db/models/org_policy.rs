@@ -1,4 +1,5 @@
 use axol::{ErrorExt, Result};
+use chrono::{DateTime, Utc};
 use log::error;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -6,7 +7,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use crate::db::Conn;
+use crate::{db::Conn, util::format_date};
 
 use super::{TwoFactor, UserOrgType, UserOrganization};
 
@@ -19,6 +20,7 @@ pub struct OrganizationPolicy {
     pub atype: OrgPolicyType,
     pub enabled: bool,
     pub data: Value,
+    pub revision_date: DateTime<Utc>,
 }
 
 // https://github.com/bitwarden/server/blob/b86a04cef9f1e1b82cf18e49fc94e017c641130c/src/Core/Enums/PolicyType.cs
@@ -82,6 +84,7 @@ impl From<Row> for OrganizationPolicy {
             atype: OrgPolicyType::from_repr(row.get(2)).unwrap_or(OrgPolicyType::Unknown),
             enabled: row.get(3),
             data: row.get(4),
+            revision_date: row.get(5),
         }
     }
 }
@@ -95,6 +98,7 @@ impl OrganizationPolicy {
             atype,
             enabled: false,
             data,
+            revision_date: Utc::now(),
         }
     }
 
@@ -105,6 +109,8 @@ impl OrganizationPolicy {
             "type": self.atype,
             "data": self.data,
             "enabled": self.enabled,
+            "revisionDate": format_date(&self.revision_date),
+            "canToggleState": true,
             "object": "policy",
         })
     }
@@ -113,14 +119,16 @@ impl OrganizationPolicy {
 /// Database methods
 impl OrganizationPolicy {
     pub async fn save(&mut self, conn: &Conn) -> Result<()> {
+        self.revision_date = Utc::now();
         conn.execute(
-            r"INSERT INTO organization_policies (uuid, organization_uuid, atype, enabled, data) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (uuid) DO UPDATE
+            r"INSERT INTO organization_policies (uuid, organization_uuid, atype, enabled, data, revision_date) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (uuid) DO UPDATE
         SET
         organization_uuid = EXCLUDED.organization_uuid,
         atype = EXCLUDED.atype,
         enabled = EXCLUDED.enabled,
-        data = EXCLUDED.data",
-            &[&self.uuid, &self.organization_uuid, &(self.atype as i32), &self.enabled, &self.data],
+        data = EXCLUDED.data,
+        revision_date = EXCLUDED.revision_date",
+            &[&self.uuid, &self.organization_uuid, &(self.atype as i32), &self.enabled, &self.data, &self.revision_date],
         )
         .await
         .ise()?;
