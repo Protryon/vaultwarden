@@ -19,7 +19,7 @@ use crate::{
         OrganizationPolicy, RepromptType, UserOrgType, UserOrganization,
     },
     events::log_event,
-    util::AutoTxn,
+    util::{AutoTxn, deserialize_blank_as_none},
 };
 
 use super::{GlobalDomainQuery, folders::FolderData};
@@ -185,8 +185,10 @@ pub struct CipherData {
     // Id is optional as it is included only in bulk share
     pub id: Option<Uuid>,
     // Folder id is not included in import
+    #[serde(default, deserialize_with = "deserialize_blank_as_none")]
     folder_id: Option<Uuid>,
     // TODO: Some of these might appear all the time, no need for Option
+    #[serde(default, deserialize_with = "deserialize_blank_as_none")]
     pub organization_id: Option<Uuid>,
 
     /*
@@ -212,6 +214,10 @@ pub struct CipherData {
     card: Option<Value>,
     identity: Option<Value>,
     ssh_key: Option<Value>,
+    // Obsolete upstream in favor of `data`, but still what the Android app sends.
+    bank_account: Option<Value>,
+    drivers_license: Option<Value>,
+    passport: Option<Value>,
 
     // Newer Bitwarden clients may send the whole cipher body as a single
     // serialized-JSON string here instead of the per-type structured objects
@@ -240,7 +246,7 @@ pub struct CipherData {
     // loss. It's not an error when no value is provided; this can happen
     // when using older client versions, or if the operation doesn't involve
     // updating an existing cipher.
-    #[serde(deserialize_with = "deserialize_last_known_revision_date")]
+    #[serde(default, deserialize_with = "deserialize_last_known_revision_date")]
     last_known_revision_date: Option<DateTime<Utc>>,
 }
 
@@ -257,6 +263,7 @@ fn deserialize_last_known_revision_date<'de, D: Deserializer<'de>>(de: D) -> Res
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PartialCipherData {
+    #[serde(default, deserialize_with = "deserialize_blank_as_none")]
     folder_id: Option<Uuid>,
     favorite: bool,
 }
@@ -444,9 +451,9 @@ pub async fn update_cipher_from_data(
         CipherType::Card => data.card,
         CipherType::Identity => data.identity,
         CipherType::SshKey => data.ssh_key,
-        // Bitwarden obsoleted the structured request field for these types in favor of
-        // the serialized `data` string, so there is no per-type field to read here.
-        CipherType::BankAccount | CipherType::DriversLicense | CipherType::Passport => None,
+        CipherType::BankAccount => data.bank_account,
+        CipherType::DriversLicense => data.drivers_license,
+        CipherType::Passport => data.passport,
         CipherType::Unknown => err!("Invalid type"),
     };
 
@@ -1175,6 +1182,7 @@ async fn _set_cipher_archived_by_uuid(uuid: Uuid, headers: &Headers, conn: &mut 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveCipherData {
+    #[serde(default, deserialize_with = "deserialize_blank_as_none")]
     folder_id: Option<Uuid>,
     ids: Vec<Uuid>,
 }
@@ -1906,5 +1914,179 @@ mod tests {
         resp.assert_ok();
         let atts = resp.json()["attachments"].as_array().cloned().unwrap_or_default();
         assert_eq!(atts.len(), 1, "legacy upload should attach one file: {}", resp.body);
+    }
+
+    // --- Android client contract --------------------------------------------
+    // The Android app omits null keys instead of sending them, and decodes responses with strict
+    // Kotlin models. Ref: `CipherJsonRequest` and `SyncResponseJson` in github.com/bitwarden/android.
+
+    /// The fewest keys the Android app sends when saving an item.
+    fn android_cipher(atype: i32, key: &str, body: serde_json::Value) -> serde_json::Value {
+        json!({
+            "type": atype,
+            "name": "2.name|mac",
+            "favorite": false,
+            "reprompt": 0,
+            "key": "2.cipherkey|mac",
+            "encryptedFor": "00000000-0000-0000-0000-000000000000",
+            key: body,
+        })
+    }
+
+    /// A date the Android app can parse: RFC 3339 with at most 7 fractional digits.
+    fn assert_android_date(value: &serde_json::Value, context: &str) {
+        let raw = value.as_str().unwrap_or_else(|| panic!("{context} must be a date, got {value}"));
+        chrono::DateTime::parse_from_rfc3339(raw).unwrap_or_else(|e| panic!("{context}: {raw}: {e}"));
+        let fraction = raw.split_once('.').map_or(0, |(_, f)| f.chars().take_while(char::is_ascii_digit).count());
+        assert!(fraction <= 7, "{context}: {raw} has {fraction} fractional digits");
+    }
+
+    /// Asserts everything the Android app's cipher model declares as non-nullable.
+    fn assert_android_cipher(cipher: &serde_json::Value) {
+        for key in ["organizationUseTotp", "edit", "viewPassword", "favorite"] {
+            assert!(cipher[key].is_boolean(), "{key} must be a boolean: {cipher}");
+        }
+        for key in ["type", "reprompt"] {
+            assert!(cipher[key].is_i64(), "{key} must be a number: {cipher}");
+        }
+        assert!(cipher["id"].is_string());
+        assert!(cipher["permissions"]["delete"].is_boolean() && cipher["permissions"]["restore"].is_boolean());
+        assert!(cipher["data"].is_null() || cipher["data"].is_string(), "data must never be an object: {cipher}");
+        for key in ["creationDate", "revisionDate"] {
+            assert_android_date(&cipher[key], key);
+        }
+        for key in ["deletedDate", "archivedDate"] {
+            if !cipher[key].is_null() {
+                assert_android_date(&cipher[key], key);
+            }
+        }
+        for field in cipher["fields"].as_array().into_iter().flatten() {
+            assert!(field["type"].is_i64(), "field type must be a number: {field}");
+        }
+        for entry in cipher["passwordHistory"].as_array().into_iter().flatten() {
+            assert!(entry["password"].is_string(), "history password must be a string: {entry}");
+            assert_android_date(&entry["lastUsedDate"], "lastUsedDate");
+        }
+        let login = &cipher["login"];
+        if !login["passwordRevisionDate"].is_null() {
+            assert_android_date(&login["passwordRevisionDate"], "passwordRevisionDate");
+        }
+        for uri in login["uris"].as_array().into_iter().flatten() {
+            assert!(uri["match"].is_null() || uri["match"].is_i64(), "match must be a number: {uri}");
+        }
+        for credential in login["fido2Credentials"].as_array().into_iter().flatten() {
+            assert_android_date(&credential["creationDate"], "creationDate");
+        }
+    }
+
+    #[tokio::test]
+    async fn android_can_save_every_item_type() {
+        let client = TestClient::register_and_login().await;
+
+        for (atype, key, body) in [
+            (1, "login", json!({})),
+            (1, "login", json!({ "username": "2.u|mac", "password": "2.p|mac", "uris": [{ "uri": "2.uri|mac", "match": 5 }] })),
+            (2, "secureNote", json!({ "type": 0 })),
+            (3, "card", json!({ "number": "2.n|mac" })),
+            (4, "identity", json!({ "ssn": "2.s|mac" })),
+            (5, "sshKey", json!({ "publicKey": "2.a|mac", "privateKey": "2.b|mac", "keyFingerprint": "2.c|mac" })),
+            (6, "bankAccount", json!({ "bankName": "2.b|mac" })),
+            (7, "driversLicense", json!({ "firstName": "2.f|mac" })),
+            (8, "passport", json!({ "surname": "2.s|mac" })),
+        ] {
+            let request = android_cipher(atype, key, body.clone());
+            let created = client.post("/api/ciphers", request.clone()).await;
+            created.assert_ok();
+            let id = created.json()["id"].as_str().unwrap().to_string();
+
+            let updated = client.put(&format!("/api/ciphers/{id}"), request).await;
+            updated.assert_ok();
+            for response in [created.json(), updated.json(), client.get(&format!("/api/ciphers/{id}")).await.json()] {
+                assert_android_cipher(&response);
+                for (field, value) in body.as_object().unwrap() {
+                    assert_eq!(&response[key][field], value, "{key}.{field} must round-trip: {response}");
+                }
+            }
+        }
+
+        let sync = client.get("/api/sync").await.json();
+        assert_eq!(sync["ciphers"].as_array().unwrap().len(), 9);
+        sync["ciphers"].as_array().unwrap().iter().for_each(assert_android_cipher);
+    }
+
+    // Values other clients or importers stored that a strict client can't decode. One of them
+    // makes the item, or for the SDK the whole sync, unreadable.
+    #[tokio::test]
+    async fn unparseable_stored_values_are_repaired_in_responses() {
+        let client = TestClient::register_and_login().await;
+
+        let login = json!({
+            "uris": [{ "uri": "2.a|mac", "match": "3" }, { "uri": "2.b|mac", "match": "nope" }, { "uri": "2.c|mac", "match": null }],
+            "passwordRevisionDate": "2026-12-29T10:00:00.123456789Z",
+            "fido2Credentials": [{ "credentialId": "2.c|mac", "creationDate": "2026-12-29T10:00:00.123456789Z" }],
+        });
+        let mut request = android_cipher(1, "login", login);
+        request["fields"] = json!([{ "type": "0", "name": "2.f|mac" }, { "name": "2.g|mac" }]);
+        request["passwordHistory"] = json!([
+            { "password": "2.old|mac", "lastUsedDate": "garbage" },
+            { "password": null, "lastUsedDate": "2026-12-29T10:00:00Z" },
+            { "password": "2.older|mac", "lastUsedDate": "2026-12-29T10:00:00.123456789Z" },
+        ]);
+
+        let created = client.post("/api/ciphers", request).await;
+        created.assert_ok();
+        let created = created.json();
+        assert_android_cipher(&created);
+        assert_eq!(created["login"]["uris"][0]["match"], 3);
+        assert!(created["login"]["uris"][1]["match"].is_null());
+        assert_eq!(created["login"]["passwordRevisionDate"], "2026-12-29T10:00:00.123456Z");
+        assert_eq!(created["fields"][0]["type"], 0);
+        assert_eq!(created["fields"][1]["type"], 1, "an unknown type falls back to hidden");
+        assert_eq!(created["passwordHistory"].as_array().unwrap().len(), 2, "null passwords are dropped");
+        assert_eq!(created["passwordHistory"][0]["lastUsedDate"], "1970-01-01T00:00:00.000000Z");
+
+        let mut garbage = android_cipher(1, "login", json!({ "passwordRevisionDate": "garbage" }));
+        garbage["folderId"] = json!("");
+        garbage["organizationId"] = json!("");
+        let garbage = client.post("/api/ciphers", garbage).await;
+        garbage.assert_ok();
+        assert_android_cipher(&garbage.json());
+        assert!(garbage.json()["folderId"].is_null(), "a blank folder id means no folder");
+    }
+
+    // Regression: joining every member's folder rows returned an org cipher once per member that
+    // had filed it, so clients saw duplicates and lost the folder.
+    #[tokio::test]
+    async fn org_cipher_filed_by_several_members_syncs_once() {
+        let (owner, member) = (TestClient::register_and_login().await, TestClient::register_and_login().await);
+        let org = owner.create_org("folder-org").await;
+        let org_id = org["id"].as_str().unwrap();
+        let (col_a, col_b) = (owner.create_org_collection(org_id, "2.a|mac").await, owner.create_org_collection(org_id, "2.b|mac").await);
+        owner.add_org_member(org_id, &member).await;
+
+        let cipher = owner.create_org_cipher(org_id, &col_a, "2.shared|mac").await;
+        let id = cipher["id"].as_str().unwrap();
+        owner.put(&format!("/api/ciphers/{id}/collections"), json!({ "collectionIds": [col_a, col_b] })).await.assert_ok();
+
+        let mut folders = Vec::new();
+        for user in [&owner, &member] {
+            let folder = user.create_folder("2.folder|mac").await;
+            user.put("/api/ciphers/move", json!({ "ids": [id], "folderId": folder })).await.assert_ok();
+            folders.push(folder);
+        }
+
+        for (user, folder) in [&owner, &member].into_iter().zip(&folders) {
+            let sync = user.get("/api/sync").await.json();
+            let matching: Vec<_> = sync["ciphers"].as_array().unwrap().iter().filter(|c| c["id"] == id).collect();
+            assert_eq!(matching.len(), 1, "the cipher must be listed once: {matching:?}");
+            assert_eq!(matching[0]["folderId"], json!(folder), "each member sees their own folder");
+            assert_eq!(matching[0]["collectionIds"].as_array().unwrap().len(), 2);
+        }
+
+        let details = owner.get(&format!("/api/ciphers/organization-details?organizationId={org_id}")).await;
+        details.assert_ok();
+        let details = details.json();
+        assert_eq!(details["data"].as_array().unwrap().len(), 1, "org view must list it once: {details}");
+        assert_eq!(details["data"][0]["id"], id);
     }
 }

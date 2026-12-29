@@ -97,6 +97,21 @@ free function for driving TOTP logins). Mail is disabled in the test config, so
 org and emergency-access invites to existing users auto-accept and only need
 confirming.
 
+## Running against CockroachDB
+
+`VW_TEST_DB_PORT` points the whole suite at another local server. Run it after adding a
+migration or non-trivial SQL, since Cockroach is a supported target:
+
+```bash
+docker run -d --rm --name vw-crdb -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v23.1.28 start-single-node --insecure
+docker exec vw-crdb ./cockroach sql --insecure -e "CREATE USER vaultwarden; GRANT admin TO vaultwarden"
+VW_TEST_DB_PORT=26257 cargo test -- --test-threads=1
+docker stop vw-crdb
+```
+
+Keep `--test-threads=1`: Cockroach aborts conflicting transactions and expects the client to
+retry them, which the server does not do, so parallel tests fail with spurious 500s.
+
 ## Debugging failures
 
 Endpoint tests only see the HTTP status and body; a `500` comes back with an

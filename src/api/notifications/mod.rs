@@ -352,7 +352,7 @@ impl WebSocketUsers {
         self.send_update(user.uuid, &data).await;
 
         if CONFIG.push.is_some() {
-            push_logout(user, acting_device_uuid);
+            push_logout(user, acting_device_uuid, conn).await?;
         }
         Ok(())
     }

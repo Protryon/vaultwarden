@@ -196,7 +196,6 @@ impl Organization {
             "businessTaxNumber": null,
 
             "billingEmail": self.billing_email,
-            "plan": "TeamsAnnually",
             "planType": 5, // TeamsAnnually plan
             "usersGetPremium": true,
             "object": "organization",

@@ -302,6 +302,23 @@ pub fn format_date(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
+/// Re-formats a client-supplied RFC 3339 date like [`format_date`], falling back to the epoch.
+///
+/// Stored dates are echoed to every client, and a single one a client can't parse breaks the whole
+/// item for it. Android in particular rejects more than 7 fractional digits.
+pub fn validate_and_format_date(dt: &str) -> String {
+    let dt = DateTime::parse_from_rfc3339(dt).map(|dt| dt.to_utc()).unwrap_or(DateTime::UNIX_EPOCH);
+    format_date(&dt)
+}
+
+/// Deserializes an optional UUID, treating a blank string as absent like upstream does.
+pub fn deserialize_blank_as_none<'de, D: Deserializer<'de>>(de: D) -> Result<Option<uuid::Uuid>, D::Error> {
+    match Option::<String>::deserialize(de)? {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse().map(Some).map_err(de::Error::custom),
+        _ => Ok(None),
+    }
+}
+
 /// Formats a `DateTime<Local>` using the specified format string.
 ///
 /// For a `DateTime<Local>`, the `%Z` specifier normally formats as the

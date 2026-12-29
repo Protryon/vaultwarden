@@ -1170,6 +1170,53 @@ mod tests {
         assert!(j["AccountKeys"].is_object(), "api-key response should include AccountKeys: {}", resp.body);
     }
 
+    // Bitwarden's account switcher signs one app install (one device identifier) in to several
+    // accounts. Each login must stand on its own.
+    #[tokio::test]
+    async fn two_accounts_can_share_a_device() {
+        async fn login(client: &mut TestClient, name: &str) -> String {
+            let form = [
+                ("grant_type", "password"),
+                ("username", client.email.as_str()),
+                ("password", client.master_password_hash.as_str()),
+                ("scope", "api offline_access"),
+                ("client_id", "mobile"),
+                ("device_identifier", client.device_id.as_str()),
+                ("device_name", name),
+                ("device_type", "0"),
+            ];
+            let resp = client.post_form("/identity/connect/token", &form).await;
+            resp.assert_ok();
+            let refresh_token = resp.json()["refresh_token"].as_str().unwrap().to_string();
+            client.login().await;
+            refresh_token
+        }
+
+        let mut first = TestClient::new().await;
+        first.register().await;
+        let mut second = TestClient::new().await;
+        second.register().await;
+        second.device_id = first.device_id.clone();
+
+        let first_refresh = login(&mut first, "phone").await;
+        let second_refresh = login(&mut second, "phone").await;
+        assert_ne!(first_refresh, second_refresh);
+
+        for (client, refresh_token) in [(&first, &first_refresh), (&second, &second_refresh)] {
+            client.get("/api/sync").await.assert_ok();
+            let form = [("grant_type", "refresh_token"), ("refresh_token", refresh_token.as_str())];
+            client.post_form("/identity/connect/token", &form).await.assert_ok();
+
+            let devices = client.get("/api/devices").await.json();
+            assert_eq!(devices["data"].as_array().unwrap().len(), 1, "each account sees its own login: {devices}");
+        }
+
+        // Signing one account out of all its sessions leaves the other alone.
+        first.post("/api/accounts/security-stamp", json!({ "masterPasswordHash": first.master_password_hash })).await.assert_ok();
+        first.get("/api/sync").await.assert_status(401);
+        second.get("/api/sync").await.assert_ok();
+    }
+
     #[tokio::test]
     async fn refresh_with_bad_token_returns_invalid_grant() {
         let client = TestClient::new().await;

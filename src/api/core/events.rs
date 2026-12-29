@@ -1,5 +1,5 @@
 use axol::prelude::*;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -14,9 +14,26 @@ use crate::{
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRange {
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
     continuation_token: Option<DateTime<Utc>>,
+}
+
+impl EventRange {
+    /// The `(start, end)` to query. Both bounds are optional and default to the last 30 days.
+    // Upstream: ApiHelpers.GetDateRange
+    fn bounds(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+        let mut end = self.end.unwrap_or_else(Utc::now);
+        let mut start = self.start.unwrap_or_else(|| end - Duration::days(30));
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        if end - start > Duration::days(367) {
+            err!("Date range must be < 367 days.")
+        }
+        // Pages run newest to oldest, so the next page ends where the previous one stopped.
+        Ok((start, self.continuation_token.unwrap_or(end)))
+    }
 }
 
 // Upstream: https://github.com/bitwarden/server/blob/9ecf69d9cabce732cf2c57976dd9afa5728578fb/src/Api/Controllers/EventsController.cs#LL84C35-L84C41
@@ -30,13 +47,9 @@ pub async fn get_org_events(Path(org_uuid): Path<Uuid>, Query(data): Query<Event
         Vec::with_capacity(0)
     } else {
         let conn = DB.get().await.ise()?;
-        let end_date = if let Some(before_date) = data.continuation_token {
-            before_date
-        } else {
-            data.end
-        };
+        let (start_date, end_date) = data.bounds()?;
 
-        Event::find_by_organization(&conn, org_uuid, data.start, end_date).await?.iter().map(|e| e.to_json()).collect()
+        Event::find_by_organization(&conn, org_uuid, start_date, end_date).await?.iter().map(|e| e.to_json()).collect()
     };
 
     Ok(Json(json!({
@@ -55,13 +68,9 @@ pub async fn get_cipher_events(Path(cipher_uuid): Path<Uuid>, Query(data): Query
         let mut events_json = Vec::with_capacity(0);
         let conn = DB.get().await.ise()?;
         if UserOrganization::user_has_ge_admin_access_to_cipher(&conn, headers.user.uuid, cipher_uuid).await? {
-            let end_date = if let Some(before_date) = data.continuation_token {
-                before_date
-            } else {
-                data.end
-            };
+            let (start_date, end_date) = data.bounds()?;
 
-            events_json = Event::find_by_cipher(&conn, cipher_uuid, data.start, end_date).await?.iter().map(|e| e.to_json()).collect()
+            events_json = Event::find_by_cipher(&conn, cipher_uuid, start_date, end_date).await?.iter().map(|e| e.to_json()).collect()
         }
         events_json
     };
@@ -88,14 +97,10 @@ pub async fn get_user_events(Path(path): Path<GetUserEventsQuery>, Query(data): 
     let events_json: Vec<Value> = if !CONFIG.settings.org_events_enabled {
         Vec::with_capacity(0)
     } else {
-        let end_date = if let Some(before_date) = data.continuation_token {
-            before_date
-        } else {
-            data.end
-        };
+        let (start_date, end_date) = data.bounds()?;
         let conn = DB.get().await.ise()?;
 
-        Event::find_by_organization_and_user(&conn, path.org_uuid, path.user_id, data.start, end_date).await?.iter().map(|e| e.to_json()).collect()
+        Event::find_by_organization_and_user(&conn, path.org_uuid, path.user_id, start_date, end_date).await?.iter().map(|e| e.to_json()).collect()
     };
 
     Ok(Json(json!({
@@ -210,6 +215,29 @@ mod tests {
         assert_eq!(resp.json()["object"], "list");
         let types: Vec<i64> = resp.json()["data"].as_array().unwrap().iter().filter_map(|e| e["type"].as_i64()).collect();
         assert!(types.contains(&1100), "org events should include CipherCreated (1100): {}", resp.body);
+    }
+
+    #[tokio::test]
+    async fn event_range_is_optional_and_bounded() {
+        let (owner, org_id, cipher_id) = org_with_cipher().await;
+        let day = |offset: i64| (Utc::now() + Duration::days(offset)).to_rfc3339_opts(SecondsFormat::Secs, true);
+
+        for base in [format!("/api/organizations/{org_id}/events"), format!("/api/ciphers/{cipher_id}/events")] {
+            // No range covers the last 30 days; a reversed one is put the right way round.
+            for query in [String::new(), format!("?start={}", day(-1)), format!("?start={}&end={}", day(1), day(-1))] {
+                let resp = owner.get(&format!("{base}{query}")).await;
+                resp.assert_ok();
+                let events = resp.json();
+                assert!(events["data"].as_array().unwrap().iter().any(|e| e["type"] == 1100), "{base}{query}: {}", resp.body);
+            }
+
+            // Only an end date: the window is the 30 days before it, which excludes today.
+            let resp = owner.get(&format!("{base}?end={}", day(-5))).await;
+            resp.assert_ok();
+            assert_eq!(resp.json()["data"], json!([]), "{base}: {}", resp.body);
+
+            owner.get(&format!("{base}?start={}&end={}", day(-400), day(0))).await.assert_status(400);
+        }
     }
 
     #[tokio::test]

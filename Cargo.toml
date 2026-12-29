@@ -103,6 +103,11 @@ lto = "thin"
 [profile.dev.package.argon2]
 opt-level = 3
 
+# Same for ring: its PBKDF2 loop (server-side master password hashing, run on every
+# register/login) otherwise dominates the runtime of the test suite.
+[profile.dev.package.ring]
+opt-level = 3
+
 # A little bit of a speedup
 [profile.dev]
 split-debuginfo = "unpacked"

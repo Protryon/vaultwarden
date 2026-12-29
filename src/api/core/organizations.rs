@@ -10,7 +10,7 @@ use serde_with::serde_as;
 use uuid::Uuid;
 
 use crate::api::{PasswordData, UpdateType, ws_users};
-use crate::auth::{Headers, ManagerHeaders, ManagerHeadersLoose, OrgAdminHeaders, OrgOwnerHeaders, decode_invite};
+use crate::auth::{Headers, ManagerHeaders, ManagerHeadersLoose, OrgAdminHeaders, OrgHeaders, OrgOwnerHeaders, decode_invite};
 use crate::db::{
     Cipher, Collection, CollectionCipher, CollectionGroup, CollectionUser, Conn, DB, EventType, FullCipher, Group, GroupUser, Invitation, OrgPolicyErr,
     OrgPolicyType, Organization, OrganizationApiKey, OrganizationPolicy, TwoFactor, User, UserOrgStatus, UserOrgType, UserOrganization,
@@ -46,6 +46,7 @@ pub fn route(router: Router) -> Router {
         .put("/organizations/:org_uuid/collections/:col_id/users", put_collection_users)
         .get("/ciphers/organization-details", get_org_details)
         .get("/organizations/:org_uuid/users", get_org_users)
+        .get("/organizations/:org_uuid/users/mini-details", get_org_users_mini_details)
         .post("/organizations/:org_uuid/keys", post_org_keys)
         .post("/organizations/:org_uuid/users/invite", send_invite)
         .post("/organizations/:org_uuid/users/reinvite", bulk_reinvite_user)
@@ -64,6 +65,7 @@ pub fn route(router: Router) -> Router {
         .get("/organizations/:org_uuid/policies", list_policies)
         .get("/organizations/:org_uuid/policies/token", list_policies_token)
         .get("/organizations/:org_uuid/policies/invited-user", list_policies_invited_user)
+        .get("/organizations/:org_uuid/policies/master-password", get_master_password_policy)
         .get("/organizations/:org_uuid/policies/:pol_type", get_policy)
         .put("/organizations/:org_uuid/policies/:pol_type", put_policy)
         .get("/organizations/:org_uuid/tax", get_organization_tax)
@@ -81,6 +83,7 @@ pub fn route(router: Router) -> Router {
         .put("/organizations/:org_uuid/users/:user_id/restore", restore_organization_user)
         .put("/organizations/:org_uuid/users/restore", bulk_restore_organization_user)
         .get("/organizations/:org_uuid/groups", get_groups)
+        .get("/organizations/:org_uuid/groups/details", get_groups)
         .post("/organizations/:org_uuid/groups/:group_id", put_group)
         .post("/organizations/:org_uuid/groups", post_groups)
         .put("/organizations/:org_uuid/groups/:group_id", put_group)
@@ -96,7 +99,9 @@ pub fn route(router: Router) -> Router {
         .put("/organizations/:org_uuid/users/:user_id/groups", put_user_groups)
         .post("/organizations/:org_uuid/groups/:group_id/delete-user/:user_id", delete_group_user)
         .delete("/organizations/:org_uuid/groups/:group_id/users/:user_id", delete_group_user)
-        .get("/organizations/:org_uuid/keys", get_organization_keys)
+        .get("/organizations/:org_uuid/public-key", get_organization_public_key)
+        // Renamed to public-key upstream, kept for older clients.
+        .get("/organizations/:org_uuid/keys", get_organization_public_key)
         .put("/organizations/:org_uuid/users/:user_id/reset-password", put_reset_password)
         .get("/organizations/:org_uuid/users/:user_id/reset-password-details", get_reset_password_details)
         .put("/organizations/:org_uuid/users/:user_id/reset-password-enrollment", put_reset_password_enrollment)
@@ -322,18 +327,25 @@ async fn get_user_collections(headers: Headers) -> Result<Json<Value>> {
     })))
 }
 
-#[derive(Deserialize)]
-struct IdentifierPath {
-    #[serde(rename = "org_id")]
-    #[allow(dead_code)]
-    identifier: String,
-}
+// The identifier is the org's uuid, as that's the only identifier we hand out.
+async fn get_auto_enroll_status(Path(identifier): Path<String>, headers: Headers) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
 
-#[allow(unused_variables)]
-async fn get_auto_enroll_status(Path(path): Path<IdentifierPath>) -> Result<Json<Value>> {
-    //TODO
+    let reset_password_enabled = match identifier.parse::<Uuid>() {
+        Ok(org_uuid) => {
+            if UserOrganization::get(&conn, headers.user.uuid, org_uuid).await?.is_none() {
+                return Err(Error::NotFound);
+            }
+            OrganizationPolicy::org_is_reset_password_auto_enroll(&conn, org_uuid).await?
+        }
+        Err(_) => false,
+    };
+
     Ok(Json(json!({
-        "resetPasswordEnabled": false, //Not Implemented.
+        "object": "organizationAutoEnrollStatus",
+        "id": identifier,
+        "identifier": identifier,
+        "resetPasswordEnabled": reset_password_enabled,
     })))
 }
 
@@ -805,6 +817,32 @@ async fn _get_org_details(org_uuid: Uuid, user_uuid: Uuid, conn: &Conn) -> Resul
     Ok(Value::Array(ciphers_json))
 }
 
+/// The member list any member may see, as opposed to the management view of [`get_org_users`].
+async fn get_org_users_mini_details(Path(org_uuid): Path<Uuid>, headers: OrgHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
+    let conn = DB.get().await.ise()?;
+
+    let mut users_json = Vec::new();
+    for member in UserOrganization::find_by_org(&conn, org_uuid).await? {
+        let user = User::get(&conn, member.user_uuid).await?.ok_or(Error::NotFound)?;
+        users_json.push(json!({
+            "id": member.user_uuid,
+            "userId": member.user_uuid,
+            "type": member.type_manager_as_custom(),
+            "status": member.status() as i32,
+            "name": user.name,
+            "email": user.email,
+            "object": "organizationUserUserMiniDetails",
+        }));
+    }
+
+    Ok(Json(json!({
+        "data": users_json,
+        "object": "list",
+        "continuationToken": null,
+    })))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GetOrgUserData {
@@ -1143,17 +1181,17 @@ async fn accept_invite(
 
 async fn bulk_confirm_invite(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<Value>) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
-    let data = data.0;
+    let data = convert_json_key_lcase_first(data.0);
     let conn = DB.get().await.ise()?;
 
     let mut bulk_response = Vec::new();
-    match data["Keys"].as_array() {
+    match data["keys"].as_array() {
         Some(keys) => {
             for invite in keys {
-                let Ok(user_id) = Uuid::from_str(invite["Id"].as_str().unwrap_or_default()) else {
+                let Ok(user_id) = Uuid::from_str(invite["id"].as_str().unwrap_or_default()) else {
                     err!("Malformed invite ID");
                 };
-                let user_key = invite["Key"].as_str().unwrap_or_default();
+                let user_key = invite["key"].as_str().unwrap_or_default();
                 let err_msg = match _confirm_invite(org_uuid, user_id, user_key, &headers, &conn).await {
                     Ok(_) => String::new(),
                     Err(e @ axol::Error::Internal(_)) => return Err(e),
@@ -1188,8 +1226,8 @@ async fn confirm_invite(
     data: Json<Value>,
 ) -> Result<()> {
     check_org_id(org_uuid, headers.org_id)?;
-    let data = data.0;
-    let user_key = data["Key"].as_str().unwrap_or_default();
+    let data = convert_json_key_lcase_first(data.0);
+    let user_key = data["key"].as_str().unwrap_or_default();
     let conn = DB.get().await.ise()?;
     _confirm_invite(org_uuid, user_id, user_key, &headers, &conn).await
 }
@@ -1639,6 +1677,17 @@ struct OrgPolicy {
     pol_type: OrgPolicyType,
 }
 
+// Any member may read this one, clients enforce it when the master password is changed.
+async fn get_master_password_policy(Path(org_uuid): Path<Uuid>, headers: OrgHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
+    let conn = DB.get().await.ise()?;
+
+    match OrganizationPolicy::find_by_org_and_type(&conn, org_uuid, OrgPolicyType::MasterPassword).await? {
+        Some(policy) if policy.enabled => Ok(Json(policy.to_json())),
+        _ => Err(Error::NotFound),
+    }
+}
+
 async fn get_policy(
     Path(OrgPolicy {
         org_uuid,
@@ -1926,10 +1975,10 @@ async fn import(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHead
 
 async fn bulk_revoke_organization_user(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<Value>) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
-    let data = data.0;
+    let data = convert_json_key_lcase_first(data.0);
 
     let mut bulk_response = Vec::new();
-    match data["Ids"].as_array() {
+    match data["ids"].as_array() {
         Some(org_users) => {
             for user_id in org_users {
                 let Ok(user_id) = Uuid::from_str(user_id.as_str().unwrap_or_default()) else {
@@ -2003,10 +2052,10 @@ async fn _revoke_organization_user(org_uuid: Uuid, user_id: Uuid, headers: &OrgA
 
 async fn bulk_restore_organization_user(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<Value>) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
-    let data = data.0;
+    let data = convert_json_key_lcase_first(data.0);
 
     let mut bulk_response = Vec::new();
-    match data["Ids"].as_array() {
+    match data["ids"].as_array() {
         Some(org_users) => {
             for user_id in org_users {
                 let Ok(user_id) = Uuid::from_str(user_id.as_str().unwrap_or_default()) else {
@@ -2543,18 +2592,18 @@ struct OrganizationUserResetPasswordRequest {
     key: String,
 }
 
-async fn get_organization_keys(Path(org_uuid): Path<Uuid>) -> Result<Json<Value>> {
+async fn get_organization_public_key(Path(org_uuid): Path<Uuid>, headers: Headers) -> Result<Json<Value>> {
     let conn = DB.get().await.ise()?;
 
-    let org = match Organization::get(&conn, org_uuid).await? {
-        Some(organization) => organization,
-        None => err!("Organization not found"),
-    };
+    // Any membership status will do: joining members need the key to enroll in password reset.
+    if UserOrganization::get(&conn, headers.user.uuid, org_uuid).await?.is_none_or(|m| m.revoked) {
+        return Err(Error::NotFound);
+    }
+    let org = Organization::get(&conn, org_uuid).await?.ok_or(Error::NotFound)?;
 
     Ok(Json(json!({
-        "object": "organizationKeys",
+        "object": "organizationPublicKey",
         "publicKey": org.public_key,
-        "privateKey": org.private_key,
     })))
 }
 
@@ -3062,7 +3111,7 @@ mod tests {
 
         let invite = json!({ "emails": [member.email], "type": 4, "accessAll": false, "groups": [], "collections": [] });
         owner.post(&format!("/api/organizations/{org_id}/users/invite"), invite).await.assert_ok();
-        let confirm = json!({ "key": "2.memberorgkey|mac", "Key": "2.memberorgkey|mac" });
+        let confirm = json!({ "key": "2.memberorgkey|mac" });
         owner.post(&format!("/api/organizations/{org_id}/users/{member_id}/confirm"), confirm).await.assert_ok();
 
         let got = owner.get(&format!("/api/organizations/{org_id}/users/{member_id}")).await;
@@ -3437,6 +3486,39 @@ mod tests {
 
     // --- bulk member operations -------------------------------------------
 
+    // Regression: these bodies are read as untyped JSON and used to accept PascalCase only, so with
+    // a current client confirming failed and bulk revoke/restore returned 200 without doing anything.
+    #[tokio::test]
+    async fn member_operations_accept_either_key_casing() {
+        for (keys, id, key, ids) in [("keys", "id", "key", "ids"), ("Keys", "Id", "Key", "Ids")] {
+            let owner = TestClient::register_and_login().await;
+            let org = owner.create_org("casing-org").await;
+            let org_id = org["id"].as_str().unwrap();
+            let status = async |member: &TestClient| {
+                let users = owner.get(&format!("/api/organizations/{org_id}/users")).await.json();
+                let users = users["data"].as_array().unwrap().clone();
+                users.iter().find(|u| u["userId"] == json!(member.user_id)).expect("member listed")["status"].as_i64().unwrap()
+            };
+
+            let (single, bulk) = (TestClient::register_and_login().await, TestClient::register_and_login().await);
+            let invite = json!({ "emails": [single.email, bulk.email], "type": 2, "accessAll": true, "groups": [], "collections": null });
+            owner.post(&format!("/api/organizations/{org_id}/users/invite"), invite).await.assert_ok();
+
+            let (single_id, bulk_id) = (single.user_id.unwrap(), bulk.user_id.unwrap());
+            owner.post(&format!("/api/organizations/{org_id}/users/{single_id}/confirm"), json!({ key: "2.k|mac" })).await.assert_ok();
+            assert_eq!(status(&single).await, 2, "confirm with `{key}`");
+
+            let body = json!({ keys: [{ id: bulk_id, key: "2.k|mac" }] });
+            owner.post(&format!("/api/organizations/{org_id}/users/confirm"), body).await.assert_ok();
+            assert_eq!(status(&bulk).await, 2, "bulk confirm with `{keys}`");
+
+            owner.put(&format!("/api/organizations/{org_id}/users/revoke"), json!({ ids: [bulk_id] })).await.assert_ok();
+            assert_eq!(status(&bulk).await, -1, "bulk revoke with `{ids}`");
+            owner.put(&format!("/api/organizations/{org_id}/users/restore"), json!({ ids: [bulk_id] })).await.assert_ok();
+            assert_eq!(status(&bulk).await, 2, "bulk restore with `{ids}`");
+        }
+    }
+
     #[tokio::test]
     async fn bulk_revoke_and_restore_members() {
         let owner = TestClient::register_and_login().await;
@@ -3447,7 +3529,7 @@ mod tests {
         let carol_id = owner.add_org_member(&org_id, &carol).await;
 
         // Bulk revoke. Note: this endpoint reads a PascalCase `Ids` field.
-        owner.put(&format!("/api/organizations/{org_id}/users/revoke"), json!({ "Ids": [bob_id, carol_id] })).await.assert_ok();
+        owner.put(&format!("/api/organizations/{org_id}/users/revoke"), json!({ "ids": [bob_id, carol_id] })).await.assert_ok();
         for id in [bob_id, carol_id] {
             let m = owner.get(&format!("/api/organizations/{org_id}/users/{id}")).await;
             m.assert_ok();
@@ -3455,7 +3537,7 @@ mod tests {
         }
 
         // Bulk restore.
-        owner.put(&format!("/api/organizations/{org_id}/users/restore"), json!({ "Ids": [bob_id, carol_id] })).await.assert_ok();
+        owner.put(&format!("/api/organizations/{org_id}/users/restore"), json!({ "ids": [bob_id, carol_id] })).await.assert_ok();
         for id in [bob_id, carol_id] {
             let m = owner.get(&format!("/api/organizations/{org_id}/users/{id}")).await;
             m.assert_ok();
@@ -3719,5 +3801,77 @@ mod tests {
 
         let users = victim.get(&format!("/api/organizations/{org_b}/groups/{group_b}/users")).await;
         assert_eq!(users.json(), json!([]), "foreign group must stay empty");
+    }
+
+    #[tokio::test]
+    async fn member_facing_org_endpoints() {
+        let (owner, member, outsider) =
+            (TestClient::register_and_login().await, TestClient::register_and_login().await, TestClient::register_and_login().await);
+        let org = owner.create_org("member-org").await;
+        let org_id = org["id"].as_str().unwrap();
+        owner.add_org_member(org_id, &member).await;
+        let url = |path: &str| format!("/api/organizations/{org_id}/{path}");
+
+        let mini = member.get(&url("users/mini-details")).await;
+        mini.assert_ok();
+        let mini = mini.json();
+        assert_eq!(mini["data"].as_array().unwrap().len(), 2);
+        assert_eq!(mini["data"][0]["object"], "organizationUserUserMiniDetails");
+        outsider.get(&url("users/mini-details")).await.assert_status(403);
+
+        let status = member.get(&url("auto-enroll-status")).await;
+        status.assert_ok();
+        assert_eq!(status.json()["id"], org_id);
+        assert_eq!(status.json()["resetPasswordEnabled"], false);
+        outsider.get(&url("auto-enroll-status")).await.assert_status(404);
+
+        // 404 until the policy is enabled, which is how clients tell there is none.
+        member.get(&url("policies/master-password")).await.assert_status(404);
+        owner.put(&url("policies/1"), json!({ "enabled": true, "type": 1, "data": { "minLength": 14 } })).await.assert_ok();
+        let policy = member.get(&url("policies/master-password")).await;
+        policy.assert_ok();
+        assert_eq!(policy.json()["data"]["minLength"], 14);
+
+        let groups = owner.get(&url("groups/details")).await;
+        groups.assert_ok();
+        assert_eq!(groups.json()["object"], "list");
+    }
+
+    // Regression: this used to answer unauthenticated requests, private key included.
+    #[tokio::test]
+    async fn org_public_key_is_for_members_and_omits_the_private_key() {
+        let (owner, outsider) = (TestClient::register_and_login().await, TestClient::register_and_login().await);
+        let org = owner.create_org("key-org").await;
+        let org_id = org["id"].as_str().unwrap();
+
+        for path in ["keys", "public-key"] {
+            let url = format!("/api/organizations/{org_id}/{path}");
+            let response = owner.get(&url).await;
+            response.assert_ok();
+            assert_eq!(response.json()["publicKey"], "orgpub");
+            assert!(response.json().get("privateKey").is_none(), "must not expose the private key: {}", response.body);
+
+            outsider.get(&url).await.assert_status(404);
+            TestClient::new().await.get(&url).await.assert_status(401);
+        }
+    }
+
+    // Regression: both ran a query with an invalid GROUP BY and always failed with a 500.
+    #[tokio::test]
+    async fn org_vault_and_export_list_ciphers() {
+        let owner = TestClient::register_and_login().await;
+        let org = owner.create_org("export-org").await;
+        let org_id = org["id"].as_str().unwrap();
+        let col = owner.create_org_collection(org_id, "2.col|mac").await;
+        let cipher = owner.create_org_cipher(org_id, &col, "2.item|mac").await;
+
+        let details = owner.get(&format!("/api/ciphers/organization-details?organizationId={org_id}")).await;
+        details.assert_ok();
+        assert_eq!(details.json()["data"][0]["id"], cipher["id"]);
+        assert_eq!(details.json()["data"][0]["collectionIds"], json!([col]));
+
+        let export = owner.get(&format!("/api/organizations/{org_id}/export")).await;
+        export.assert_ok();
+        assert!(export.body.contains(cipher["id"].as_str().unwrap()), "export must contain the cipher: {}", export.body);
     }
 }

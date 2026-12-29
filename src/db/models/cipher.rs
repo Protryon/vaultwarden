@@ -210,12 +210,15 @@ impl FullCipher {
                 SELECT false, false, f.uuid, fav.cipher_uuid IS NOT NULL, coalesce(array_agg(cc.collection_uuid), ARRAY[]::UUID[]), NULL::TIMESTAMPTZ, c.*
                 FROM ciphers c
                 INNER JOIN user_cipher_auth uca ON uca.cipher_uuid = c.uuid AND uca.user_uuid = $1
-                LEFT JOIN folder_ciphers fc ON fc.cipher_uuid = c.uuid
-                LEFT JOIN folders f ON f.uuid = fc.folder_uuid AND f.user_uuid = $1
+                LEFT JOIN (
+                    -- Only this user's folders: an org cipher is filed separately by every member,
+                    -- and joining all of those rows would return it once per member.
+                    folder_ciphers fc INNER JOIN folders f ON f.uuid = fc.folder_uuid AND f.user_uuid = $1
+                ) ON fc.cipher_uuid = c.uuid
                 LEFT JOIN favorites fav ON fav.cipher_uuid = c.uuid AND fav.user_uuid = $1
                 LEFT JOIN collection_ciphers cc ON cc.cipher_uuid = c.uuid
                 WHERE c.organization_uuid = $2
-                GROUP BY uca.hide_passwords, fc.folder_uuid, fav.cipher_uuid
+                GROUP BY c.uuid, f.uuid, fav.cipher_uuid
                 ORDER BY c.created_at ASC
                 ",
                 &[&user_uuid, &organization_uuid],
@@ -234,12 +237,15 @@ impl FullCipher {
                 SELECT uca.read_only, uca.hide_passwords, f.uuid, fav.cipher_uuid IS NOT NULL, coalesce(array_agg(cc.collection_uuid), ARRAY[]::UUID[]), arch.archived_at, c.*
                 FROM ciphers c
                 INNER JOIN user_cipher_auth uca ON uca.cipher_uuid = c.uuid AND uca.user_uuid = $1
-                LEFT JOIN folder_ciphers fc ON fc.cipher_uuid = c.uuid
-                LEFT JOIN folders f ON f.uuid = fc.folder_uuid AND f.user_uuid = $1
+                LEFT JOIN (
+                    -- Only this user's folders: an org cipher is filed separately by every member,
+                    -- and joining all of those rows would return it once per member.
+                    folder_ciphers fc INNER JOIN folders f ON f.uuid = fc.folder_uuid AND f.user_uuid = $1
+                ) ON fc.cipher_uuid = c.uuid
                 LEFT JOIN favorites fav ON fav.cipher_uuid = c.uuid AND fav.user_uuid = $1
                 LEFT JOIN collection_ciphers cc ON cc.cipher_uuid = c.uuid
                 LEFT JOIN archives arch ON arch.cipher_uuid = c.uuid AND arch.user_uuid = $1
-                GROUP BY c.uuid, f.uuid, uca.read_only, uca.hide_passwords, fc.folder_uuid, fav.cipher_uuid, arch.archived_at
+                GROUP BY c.uuid, f.uuid, uca.read_only, uca.hide_passwords, fav.cipher_uuid, arch.archived_at
                 ORDER BY c.created_at ASC
                 ",
                 &[&user_uuid],
@@ -251,7 +257,7 @@ impl FullCipher {
     }
 
     pub fn to_json(&self, for_user: bool) -> Value {
-        use crate::util::format_date;
+        use crate::util::{format_date, validate_and_format_date};
 
         let mut attachments_json: Value = Value::Null;
         if !self.attachments.is_empty() {
@@ -279,6 +285,24 @@ impl FullCipher {
                 // Upstream always has an Uri key/value
                 data["uri"] = Value::Null;
             }
+
+            // `match` may only be a number or null, strings break clients
+            for uri in data["uris"].as_array_mut().into_iter().flatten() {
+                if let Some(raw) = uri.get("match").and_then(Value::as_str) {
+                    uri["match"] = raw.parse::<u8>().map_or(Value::Null, |n| json!(n));
+                }
+            }
+
+            if let Some(raw) = data["passwordRevisionDate"].as_str() {
+                data["passwordRevisionDate"] = json!(validate_and_format_date(raw));
+            }
+            if let Some(credentials) = data.get_mut("fido2Credentials").and_then(Value::as_array_mut) {
+                for credential in credentials {
+                    if let Some(raw) = credential.get("creationDate").and_then(Value::as_str) {
+                        credential["creationDate"] = json!(validate_and_format_date(raw));
+                    }
+                }
+            }
         }
 
         if self.cipher.atype == CipherType::SecureNote {
@@ -303,32 +327,28 @@ impl FullCipher {
 
         let mut data_json = data.clone();
 
-        data_json["fields"] = self
-            .cipher
-            .fields
-            .clone()
-            .map(|d| {
-                d.into_iter()
-                    .map(|mut f| {
-                        // Check if the `type` key is a number, strings break some clients
-                        // The fallback type is the hidden type `1`. this should prevent accidental data disclosure
-                        // If not try to convert the string value to a number and fallback to `1`
-                        // If it is both not a number and not a string, fallback to `1`
-                        match f.get("type") {
-                            Some(t) if t.is_number() => {}
-                            Some(t) if t.is_string() => {
-                                let type_num = &t.as_str().unwrap_or("1").parse::<u8>().unwrap_or(1);
-                                f["type"] = json!(type_num);
-                            }
-                            _ => {
-                                f["type"] = json!(1);
-                            }
+        let fields_json: Option<Vec<Value>> = self.cipher.fields.clone().map(|d| {
+            d.into_iter()
+                .map(|mut f| {
+                    // Check if the `type` key is a number, strings break some clients
+                    // The fallback type is the hidden type `1`. this should prevent accidental data disclosure
+                    // If not try to convert the string value to a number and fallback to `1`
+                    // If it is both not a number and not a string, fallback to `1`
+                    match f.get("type") {
+                        Some(t) if t.is_number() => {}
+                        Some(t) if t.is_string() => {
+                            let type_num = &t.as_str().unwrap_or("1").parse::<u8>().unwrap_or(1);
+                            f["type"] = json!(type_num);
                         }
-                        f
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        _ => {
+                            f["type"] = json!(1);
+                        }
+                    }
+                    f
+                })
+                .collect()
+        });
+        data_json["fields"] = json!(fields_json);
 
         let password_history_json: Vec<_> = self
             .cipher
@@ -343,13 +363,9 @@ impl FullCipher {
                         Some(p) if p.is_string() => Some(d),
                         _ => None,
                     })
-                    .map(|d| match d.get("lastUsedDate").and_then(|l| l.as_str()) {
-                        Some(l) if DateTime::parse_from_rfc3339(l).is_ok() => d,
-                        _ => {
-                            let mut d = d;
-                            d["lastUsedDate"] = json!("1970-01-01T00:00:00.000Z");
-                            d
-                        }
+                    .map(|mut d| {
+                        d["lastUsedDate"] = json!(validate_and_format_date(d.get("lastUsedDate").and_then(Value::as_str).unwrap_or_default()));
+                        d
                     })
                     .collect()
             })
@@ -387,7 +403,7 @@ impl FullCipher {
 
             "name": self.cipher.name,
             "notes": self.cipher.notes,
-            "fields": self.cipher.fields,
+            "fields": fields_json,
 
             // Modern clients (e.g. the WASM SDK used by the browser extension) deserialize
             // this as a plain string, mirroring upstream Bitwarden's `Cipher.Data` column,

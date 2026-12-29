@@ -126,10 +126,9 @@ impl Device {
 impl Device {
     pub async fn save(&mut self, conn: &Conn) -> Result<()> {
         self.updated_at = Utc::now();
-        conn.execute(r"INSERT INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_token, refresh_token, twofactor_remember, push_uuid) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (uuid) DO UPDATE
+        conn.execute(r"INSERT INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_token, refresh_token, twofactor_remember, push_uuid) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (uuid, user_uuid) DO UPDATE
         SET
         updated_at = EXCLUDED.updated_at,
-        user_uuid = EXCLUDED.user_uuid,
         name = EXCLUDED.name,
         atype = EXCLUDED.atype,
         push_token = EXCLUDED.push_token,
@@ -159,8 +158,9 @@ impl Device {
         Ok(conn.query_opt(r"SELECT * FROM devices WHERE uuid = $1 AND user_uuid = $2", &[&uuid, &user_uuid]).await.ise()?.map(Into::into))
     }
 
-    pub async fn get(conn: &Conn, uuid: Uuid) -> Result<Option<Self>> {
-        Ok(conn.query_opt(r"SELECT * FROM devices WHERE uuid = $1", &[&uuid]).await.ise()?.map(Into::into))
+    /// Every account signed in on the app install `uuid` has its own row.
+    pub async fn find_by_uuid(conn: &Conn, uuid: Uuid) -> Result<Vec<Self>> {
+        Ok(conn.query(r"SELECT * FROM devices WHERE uuid = $1", &[&uuid]).await.ise()?.into_iter().map(Into::into).collect())
     }
 
     pub async fn clear_push_token_by_uuid(conn: &Conn, uuid: Uuid) -> Result<()> {

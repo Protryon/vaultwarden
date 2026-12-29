@@ -23,3 +23,6 @@ login_ratelimit_max_burst: 1000000
 
 # plaintext admin password is "test"
 admin_token: $argon2id$v=19$m=16,t=2,p=1$dGVzdHRlc3Q$aME57ODlq+maIRv0ouzcLA
+
+# The minimum config.rs accepts; keeps register/login cheap across the whole suite.
+password_iterations: 100000

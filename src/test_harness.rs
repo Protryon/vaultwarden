@@ -40,6 +40,8 @@ use crate::db::Conn;
 // to a disposable local Postgres, so there are no secrets here.
 const DB_HOST: &str = "127.0.0.1";
 const DB_PORT: u16 = 5433;
+/// Points the suite at another local server, e.g. a CockroachDB node. See `testing/README.md`.
+const DB_PORT_ENV: &str = "VW_TEST_DB_PORT";
 const DB_USER: &str = "vaultwarden";
 const DB_PASSWORD: &str = "vaultwarden";
 /// Database used only to issue `CREATE DATABASE` / `DROP DATABASE`, since those
@@ -49,6 +51,13 @@ const MAINTENANCE_DB: &str = "postgres";
 /// The config installed into the global `CONFIG` for the duration of the test
 /// binary. Embedded so it does not depend on the process working directory.
 const TEST_CONFIG_YAML: &str = include_str!("../testing/test-config.yaml");
+
+fn db_port() -> u16 {
+    match std::env::var(DB_PORT_ENV) {
+        Ok(port) => port.parse().expect("VW_TEST_DB_PORT must be a port number"),
+        Err(_) => DB_PORT,
+    }
+}
 
 /// Ensures the one-time, process-global startup steps (`CONFIG`, RSA JWT keys)
 /// happen exactly once no matter how many tests run.
@@ -63,7 +72,8 @@ async fn global_init() {
     GLOBAL_INIT
         .get_or_init(|| async {
             if !always_cell::AlwaysCell::is_set(&crate::config::CONFIG) {
-                crate::config::load_str(TEST_CONFIG_YAML).expect("failed to load test config");
+                crate::config::load_str(&TEST_CONFIG_YAML.replace(&format!("port: {DB_PORT}"), &format!("port: {}", db_port())))
+                    .expect("failed to load test config");
             }
             // Surface server-side errors (500s show up as empty bodies over HTTP)
             // to stderr. Off unless VW_TEST_LOG is set, so normal runs stay quiet.
@@ -105,7 +115,7 @@ async fn ensure_rsa_keys() -> anyhow::Result<()> {
 /// The returned handle is aborted by the caller once the client is dropped.
 async fn connect(dbname: &str) -> anyhow::Result<(Client, JoinHandle<()>)> {
     let mut config = tokio_postgres::Config::new();
-    config.host(DB_HOST).port(DB_PORT).user(DB_USER).password(DB_PASSWORD).dbname(dbname).ssl_mode(SslMode::Disable);
+    config.host(DB_HOST).port(db_port()).user(DB_USER).password(DB_PASSWORD).dbname(dbname).ssl_mode(SslMode::Disable);
 
     let (client, connection) = config.connect(NoTls).await?;
     let handle = tokio::spawn(async move {
@@ -116,6 +126,19 @@ async fn connect(dbname: &str) -> anyhow::Result<(Client, JoinHandle<()>)> {
         }
     });
     Ok((client, handle))
+}
+
+async fn drop_database(admin: &Client, name: &str) -> anyhow::Result<()> {
+    let version: String = admin.query_one("SELECT version()", &[]).await?.get(0);
+    // Postgres refuses while other backends are connected unless forced (13+); CockroachDB
+    // never refuses and doesn't parse FORCE, but wants CASCADE for a non-empty database.
+    let suffix = if version.contains("CockroachDB") {
+        "CASCADE"
+    } else {
+        "WITH (FORCE)"
+    };
+    admin.batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" {suffix}")).await?;
+    Ok(())
 }
 
 /// A throwaway database plus a live connection to it. Obtain one via
@@ -178,8 +201,7 @@ impl TestDb {
         conn_task.abort();
 
         let (admin, admin_task) = connect(MAINTENANCE_DB).await?;
-        // WITH (FORCE) terminates any other lingering backends (Postgres 13+).
-        admin.batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")).await?;
+        drop_database(&admin, &name).await?;
         drop(admin);
         admin_task.abort();
         Ok(())
@@ -257,7 +279,7 @@ async fn ensure_server() -> &'static str {
                         // `cargo test` run starts clean. Name comes from the test config.
                         let db_name = crate::CONFIG.db.database.clone();
                         let (admin, admin_task) = connect(MAINTENANCE_DB).await.expect("connect to maintenance db");
-                        admin.batch_execute(&format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)")).await.expect("drop integration db");
+                        drop_database(&admin, &db_name).await.expect("drop integration db");
                         admin.batch_execute(&format!("CREATE DATABASE \"{db_name}\"")).await.expect("create integration db");
                         drop(admin);
                         admin_task.abort();
@@ -584,7 +606,7 @@ impl TestClient {
     /// Confirm an already-invited (auto-accepted) member. The wrapped org key is
     /// opaque to the server, so any stable string works.
     async fn confirm_org_member(&self, org_id: &str, member_id: Uuid) {
-        let confirm = json!({ "key": "2.memberorgkey|mac", "Key": "2.memberorgkey|mac" });
+        let confirm = json!({ "key": "2.memberorgkey|mac" });
         self.post(&format!("/api/organizations/{org_id}/users/{member_id}/confirm"), confirm).await.assert_ok();
     }
 

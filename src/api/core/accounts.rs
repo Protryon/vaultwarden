@@ -52,6 +52,7 @@ pub fn route(router: Router) -> Router {
         .post("/accounts/api-key", api_key)
         .post("/accounts/rotate-api-key", rotate_api_key)
         .get("/tasks", get_tasks)
+        .get("/devices", get_devices)
         .post("/auth-requests", post_auth_request)
         .get("/auth-requests", get_auth_requests_pending)
         .get("/auth-requests/pending", get_auth_requests_pending)
@@ -197,6 +198,40 @@ async fn get_auth_requests_pending(headers: Headers) -> Result<Json<Value>> {
             .filter(|request| request.approved.is_none())
             .map(AuthRequest::to_json)
             .collect::<Vec<Value>>(),
+        "continuationToken": null,
+        "object": "list"
+    })))
+}
+
+async fn get_devices(headers: Headers) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
+    let mut pending = AuthRequest::find_by_user(&conn, headers.user.uuid).await?;
+    pending.retain(|request| request.approved.is_none());
+
+    let devices: Vec<Value> = Device::find_by_user(&conn, headers.user.uuid)
+        .await?
+        .iter()
+        .map(|device| {
+            let request = pending.iter().filter(|r| r.request_device_identifier == device.uuid).max_by_key(|r| r.creation_date);
+            json!({
+                "id": device.uuid,
+                "name": device.name,
+                "type": device.atype,
+                "identifier": device.uuid,
+                "creationDate": crate::util::format_date(&device.created_at),
+                "lastActivityDate": crate::util::format_date(&device.updated_at),
+                // Trusted device encryption is not supported
+                "isTrusted": false,
+                "encryptedPublicKey": null,
+                "encryptedUserKey": null,
+                "devicePendingAuthRequest": request.map(|r| json!({ "id": r.uuid, "creationDate": crate::util::format_date(&r.creation_date) })),
+                "object": "device",
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "data": devices,
         "continuationToken": null,
         "object": "list"
     })))
@@ -1344,8 +1379,6 @@ pub struct SecretVerificationRequest {
 }
 
 pub async fn _api_key(data: Json<SecretVerificationRequest>, rotate: bool, headers: Headers) -> Result<Json<Value>> {
-    use crate::util::format_date;
-
     let data: SecretVerificationRequest = data.0;
     let mut user = headers.user;
 
@@ -1363,7 +1396,7 @@ pub async fn _api_key(data: Json<SecretVerificationRequest>, rotate: bool, heade
     let revision = user.last_revision(&conn).await?;
     Ok(Json(json!({
       "apiKey": user.api_key,
-      "revisionDate": format_date(&revision),
+      "revisionDate": crate::util::format_date(&revision),
       "object": "apiKey",
     })))
 }
@@ -1477,9 +1510,12 @@ pub async fn put_clear_device_token(Path(uuid): Path<Uuid>) -> Result<()> {
     }
     let conn = DB.get().await.ise()?;
 
-    if let Some(device) = Device::get(&conn, uuid).await? {
-        Device::clear_push_token_by_uuid(&conn, uuid).await?;
-        unregister_push_device(device.uuid).await?;
+    let devices = Device::find_by_uuid(&conn, uuid).await?;
+    Device::clear_push_token_by_uuid(&conn, uuid).await?;
+    for device in devices {
+        if let Some(push_uuid) = device.push_uuid {
+            unregister_push_device(push_uuid).await?;
+        }
     }
 
     Ok(())
@@ -2088,5 +2124,17 @@ mod tests {
         client.post("/api/accounts/set-password", set_password_body("second-hash")).await.assert_status(400);
         client.master_password_hash = "initial-hash".to_string();
         client.login().await;
+    }
+
+    #[tokio::test]
+    async fn devices_lists_only_own_devices() {
+        let (client, _other) = (TestClient::register_and_login().await, TestClient::register_and_login().await);
+        let devices = client.get("/api/devices").await;
+        devices.assert_ok();
+        let devices = devices.json();
+        assert_eq!(devices["data"].as_array().unwrap().len(), 1, "{devices}");
+        assert_eq!(devices["data"][0]["identifier"], client.device_id);
+        assert_eq!(devices["data"][0]["type"], 14);
+        assert!(devices["data"][0]["devicePendingAuthRequest"].is_null());
     }
 }

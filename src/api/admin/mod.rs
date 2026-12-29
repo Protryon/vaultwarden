@@ -547,10 +547,12 @@ async fn deauth_user(Path(uuid): Path<Uuid>, _token: AdminToken) -> Result<()> {
 
     if CONFIG.push.is_some() {
         for device in Device::find_push_devices_by_user(&conn, user.uuid).await? {
-            match unregister_push_device(device.uuid).await {
-                Ok(r) => r,
-                Err(e) => error!("Unable to unregister devices from Bitwarden server: {}", e),
+            let Some(push_uuid) = device.push_uuid else {
+                continue;
             };
+            if let Err(e) = unregister_push_device(push_uuid).await {
+                error!("Unable to unregister devices from Bitwarden server: {}", e);
+            }
         }
     }
 
