@@ -392,6 +392,12 @@ async fn user_auth_response_fields(user: &User, conn: &Conn) -> Result<Value> {
     };
 
     let account_keys = user.account_keys_json();
+    let mut decryption_options = json!({
+        "HasMasterPassword": has_master_password,
+        "MasterPasswordUnlock": master_password_unlock,
+        "Object": "userDecryptionOptions"
+    });
+    crate::api::core::add_user_key_options(user, &mut decryption_options, true);
 
     Ok(json!({
         "Key": user.akey,
@@ -404,11 +410,7 @@ async fn user_auth_response_fields(user: &User, conn: &Conn) -> Result<Value> {
         "ForcePasswordReset": user.force_password_reset,
         "MasterPasswordPolicy": master_password_policy,
         "AccountKeys": account_keys,
-        "UserDecryptionOptions": {
-            "HasMasterPassword": has_master_password,
-            "MasterPasswordUnlock": master_password_unlock,
-            "Object": "userDecryptionOptions"
-        },
+        "UserDecryptionOptions": decryption_options,
     }))
 }
 

@@ -64,6 +64,52 @@ pub struct User {
     pub external_id: Option<String>,
 
     pub force_password_reset: bool,
+
+    /// Set for accounts on Bitwarden's v2 encryption.
+    pub v2_keys: Option<AccountKeysV2>,
+    pub key_id: Option<KeyId>,
+    /// `{"wrappedUserKey1", "wrappedUserKey2"}`, for sessions that still hold the v1 user key.
+    pub v2_upgrade_token: Option<Value>,
+}
+
+/// What a v2 account has on top of the RSA key pair every account has. The signing key is wrapped
+/// by the user key; the rest is public. All of it is opaque to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountKeysV2 {
+    pub signed_public_key: String,
+    pub signature_algorithm: i32,
+    pub signing_key: String,
+    pub verifying_key: String,
+    pub security_state: String,
+    pub security_version: i32,
+}
+
+impl AccountKeysV2 {
+    fn from_row(row: &Row) -> Option<Self> {
+        Some(Self {
+            signed_public_key: row.get::<_, Option<String>>("signed_public_key")?,
+            signature_algorithm: row.get::<_, Option<i32>>("signature_algorithm")?,
+            signing_key: row.get::<_, Option<String>>("signing_key")?,
+            verifying_key: row.get::<_, Option<String>>("verifying_key")?,
+            security_state: row.get::<_, Option<String>>("security_state")?,
+            security_version: row.get::<_, Option<i32>>("security_version")?,
+        })
+    }
+}
+
+/// Id of a user key: 32 lowercase hex characters. Ids are compared as strings, so any other
+/// spelling is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyId(String);
+
+impl<'de> Deserialize<'de> for KeyId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if raw.len() != 32 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(serde::de::Error::custom("Key id must be 32 lowercase hex characters"));
+        }
+        Ok(Self(raw))
+    }
 }
 
 impl From<Row> for User {
@@ -100,6 +146,9 @@ impl From<Row> for User {
             client_kdf_parallelism: row.get(28),
             external_id: row.get(29),
             force_password_reset: row.get(30),
+            v2_keys: AccountKeysV2::from_row(&row),
+            key_id: row.get::<_, Option<String>>("key_id").map(KeyId),
+            v2_upgrade_token: row.get("v2_upgrade_token"),
         }
     }
 }
@@ -166,6 +215,9 @@ impl User {
             avatar_color: None,
             external_id: None,
             force_password_reset: false,
+            v2_keys: None,
+            key_id: None,
+            v2_upgrade_token: None,
         }
     }
 
@@ -295,14 +347,41 @@ impl User {
     /// The account's asymmetric key pair in Bitwarden's `PrivateKeysResponseModel` shape
     /// (`object: "privateKeys"`). Shared by the profile, the `/accounts/keys` response and the
     /// `/connect/token` auth response so they can't drift.
+    ///
+    /// Null for an account without keys yet: the clients' models require them once it's an object.
     pub fn account_keys_json(&self) -> Value {
+        if self.private_key.is_none() {
+            return Value::Null;
+        }
+        let v2 = self.v2_keys.as_ref();
         json!({
             "publicKeyEncryptionKeyPair": {
                 "wrappedPrivateKey": self.private_key,
                 "publicKey": self.public_key,
+                "signedPublicKey": v2.map(|k| &k.signed_public_key),
                 "object": "publicKeyEncryptionKeyPair"
             },
+            "signatureKeyPair": v2.map(|k| json!({
+                "wrappedSigningKey": k.signing_key,
+                "verifyingKey": k.verifying_key,
+                "object": "signatureKeyPair",
+            })),
+            "securityState": v2.map(|k| json!({
+                "securityState": k.security_state,
+                "securityVersion": k.security_version,
+            })),
             "object": "privateKeys"
+        })
+    }
+
+    /// The keys any other user may see, in Bitwarden's `PublicKeysResponseModel` shape.
+    pub fn public_keys_json(&self) -> Value {
+        let v2 = self.v2_keys.as_ref();
+        json!({
+            "publicKey": self.public_key,
+            "signedPublicKey": v2.map(|k| &k.signed_public_key),
+            "verifyingKey": v2.map(|k| &k.verifying_key),
+            "object": "publicKeys"
         })
     }
 
@@ -361,7 +440,7 @@ impl User {
             return Err(Error::bad_request("User email can't be empty"));
         }
 
-        conn.execute(r"INSERT INTO users (uuid, enabled, created_at, verified_at, last_verifying_at, login_verify_count, name, email, akey, email_new, email_new_token, password_hash, salt, password_iterations, security_stamp, stamp_exception, password_hint, private_key, public_key, totp_secret, totp_recover, equivalent_domains, excluded_globals, client_kdf_type, client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id, force_password_reset) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31) ON CONFLICT (uuid) DO UPDATE
+        conn.execute(r"INSERT INTO users (uuid, enabled, created_at, verified_at, last_verifying_at, login_verify_count, name, email, akey, email_new, email_new_token, password_hash, salt, password_iterations, security_stamp, stamp_exception, password_hint, private_key, public_key, totp_secret, totp_recover, equivalent_domains, excluded_globals, client_kdf_type, client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id, force_password_reset, signed_public_key, signature_algorithm, signing_key, verifying_key, security_state, security_version, key_id, v2_upgrade_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39) ON CONFLICT (uuid) DO UPDATE
         SET
         enabled = EXCLUDED.enabled,
         created_at = EXCLUDED.created_at,
@@ -392,7 +471,15 @@ impl User {
         api_key = EXCLUDED.api_key,
         avatar_color = EXCLUDED.avatar_color,
         external_id = EXCLUDED.external_id,
-        force_password_reset = EXCLUDED.force_password_reset", &[
+        force_password_reset = EXCLUDED.force_password_reset,
+        signed_public_key = EXCLUDED.signed_public_key,
+        signature_algorithm = EXCLUDED.signature_algorithm,
+        signing_key = EXCLUDED.signing_key,
+        verifying_key = EXCLUDED.verifying_key,
+        security_state = EXCLUDED.security_state,
+        security_version = EXCLUDED.security_version,
+        key_id = EXCLUDED.key_id,
+        v2_upgrade_token = EXCLUDED.v2_upgrade_token", &[
             &self.uuid,
             &self.enabled,
             &self.created_at,
@@ -424,6 +511,14 @@ impl User {
             &self.avatar_color,
             &self.external_id,
             &self.force_password_reset,
+            &self.v2_keys.as_ref().map(|k| &k.signed_public_key),
+            &self.v2_keys.as_ref().map(|k| k.signature_algorithm),
+            &self.v2_keys.as_ref().map(|k| &k.signing_key),
+            &self.v2_keys.as_ref().map(|k| &k.verifying_key),
+            &self.v2_keys.as_ref().map(|k| &k.security_state),
+            &self.v2_keys.as_ref().map(|k| k.security_version),
+            &self.key_id.as_ref().map(|k| &k.0),
+            &self.v2_upgrade_token,
         ]).await.ise()?;
         self.flag_revision(conn).await.ise()?;
         Ok(())

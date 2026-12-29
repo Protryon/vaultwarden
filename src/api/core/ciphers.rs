@@ -15,8 +15,8 @@ use crate::{
     api::{self, PasswordData, UpdateType, ws_users},
     auth::Headers,
     db::{
-        Archive, Attachment, Cipher, CipherType, Collection, CollectionCipher, CollectionWithAccess, Conn, DB, EventType, Folder, FullCipher, OrgPolicyType,
-        OrganizationPolicy, RepromptType, UserOrgType, UserOrganization,
+        Archive, Attachment, Cipher, CipherType, Collection, CollectionCipher, CollectionWithAccess, Conn, DB, EventType, Folder, FullCipher, KeyId,
+        OrgPolicyType, OrganizationPolicy, RepromptType, UserOrgType, UserOrganization, is_blob_encrypted,
     },
     events::log_event,
     util::{AutoTxn, deserialize_blank_as_none},
@@ -128,6 +128,9 @@ pub async fn sync(Query(data): Query<SyncData>, headers: Headers) -> Result<Json
         Value::Null
     };
 
+    let mut user_decryption = json!({ "masterPasswordUnlock": master_password_unlock });
+    api::core::add_user_key_options(&headers.user, &mut user_decryption, false);
+
     let domains_json = if data.exclude_domains {
         Value::Null
     } else {
@@ -149,9 +152,7 @@ pub async fn sync(Query(data): Query<SyncData>, headers: Headers) -> Result<Json
         "ciphers": ciphers_json,
         "domains": domains_json,
         "sends": sends_json,
-        "userDecryption": {
-            "masterPasswordUnlock": master_password_unlock,
-        },
+        "userDecryption": user_decryption,
         "unofficialServer": true,
         "object": "sync"
     })))
@@ -183,6 +184,7 @@ pub async fn get_cipher(Path(uuid): Path<Uuid>, headers: Headers) -> Result<Json
 #[serde(rename_all = "camelCase")]
 pub struct CipherData {
     // Id is optional as it is included only in bulk share
+    #[serde(alias = "Id")]
     pub id: Option<Uuid>,
     // Folder id is not included in import
     #[serde(default, deserialize_with = "deserialize_blank_as_none")]
@@ -199,7 +201,8 @@ pub struct CipherData {
     SshKey = 5
     */
     pub r#type: CipherType,
-    pub name: String,
+    /// Absent when `data` is a v2 blob, which has the name sealed inside.
+    pub name: Option<String>,
     pub notes: Option<String>,
     fields: Option<Vec<Value>>,
 
@@ -219,7 +222,11 @@ pub struct CipherData {
     drivers_license: Option<Value>,
     passport: Option<Value>,
 
-    // Newer Bitwarden clients may send the whole cipher body as a single
+    /// Id of the key the client encrypted this cipher with, from clients that know about key ids.
+    encrypted_by_key_id: Option<KeyId>,
+
+    // Either a v2 sealed blob, which replaces all of the encrypted fields above, or:
+    // newer Bitwarden clients may send the whole cipher body as a single
     // serialized-JSON string here instead of the per-type structured objects
     // above. Consulted only as a fallback when the structured field is absent.
     data: Option<Value>,
@@ -248,6 +255,29 @@ pub struct CipherData {
     // updating an existing cipher.
     #[serde(default, deserialize_with = "deserialize_last_known_revision_date")]
     last_known_revision_date: Option<DateTime<Utc>>,
+}
+
+impl CipherData {
+    /// The v2 sealed blob in `data`, if that is what it holds.
+    fn blob(&self) -> Option<Value> {
+        let blob = match self.data.as_ref()? {
+            Value::String(raw) => serde_json::from_str(raw).ok()?,
+            data => data.clone(),
+        };
+        is_blob_encrypted(&blob).then_some(blob)
+    }
+
+    /// Bitwarden's checks that depend on the format. The error is the field name and message.
+    // Upstream: CipherRequestModel.Validate
+    pub fn validate_content(&self) -> Result<(), (&'static str, &'static str)> {
+        if self.data.as_ref().and_then(Value::as_str).is_some_and(|raw| raw.len() > 500_000) {
+            return Err(("Data", "The field Data must be a string with a maximum length of 500000."));
+        }
+        if self.name.as_deref().is_none_or(|name| name.trim().is_empty()) && self.blob().is_none() {
+            return Err(("Name", "The Name field is required."));
+        }
+        Ok(())
+    }
 }
 
 fn deserialize_last_known_revision_date<'de, D: Deserializer<'de>>(de: D) -> Result<Option<DateTime<Utc>>, D::Error> {
@@ -292,7 +322,7 @@ pub async fn post_ciphers_create(mut conn: AutoTxn, headers: Headers, data: Json
     // cipher.save() below.
     enforce_personal_ownership_policy(Some(&data.cipher), &headers, &conn).await?;
 
-    let mut cipher = Cipher::new(data.cipher.r#type, data.cipher.name.clone());
+    let mut cipher = Cipher::new(data.cipher.r#type, data.cipher.name.clone().unwrap_or_default());
     cipher.user_uuid = Some(headers.user.uuid);
     cipher.save(&conn).await?;
 
@@ -320,7 +350,7 @@ pub async fn post_ciphers(mut conn: AutoTxn, headers: Headers, data: Json<Cipher
     // needed when creating a new cipher, so just ignore it unconditionally.
     data.last_known_revision_date = None;
 
-    let mut cipher = Cipher::new(data.r#type, data.name.clone());
+    let mut cipher = Cipher::new(data.r#type, data.name.clone().unwrap_or_default());
     update_cipher_from_data(&mut cipher, data, &headers, false, &mut conn, UpdateType::SyncCipherCreate).await?;
 
     let out = Json(cipher.to_json(&conn, headers.user.uuid, true).await?);
@@ -346,66 +376,11 @@ async fn enforce_personal_ownership_policy(data: Option<&CipherData>, headers: &
     Ok(())
 }
 
-pub async fn update_cipher_from_data(
-    cipher: &mut Cipher,
-    data: CipherData,
-    headers: &Headers,
-    shared_to_collection: bool,
-    conn: &mut AutoTxn,
-    ut: UpdateType,
-) -> Result<()> {
-    enforce_personal_ownership_policy(Some(&data), headers, conn).await?;
-
-    // Check that the client isn't updating an existing cipher with stale data.
-    if let Some(dt) = data.last_known_revision_date
-        && cipher.updated_at.signed_duration_since(dt).num_seconds() > 1
-    {
-        err!("The client copy of this cipher is out of date. Resync the client and try again.");
-    }
-
-    if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.organization_id {
-        err!("Organization mismatch. Please resync the client before updating the cipher")
-    }
-
-    if let Some(note) = &data.notes
-        && note.len() > 10_000
-    {
-        err!("The field Notes exceeds the maximum encrypted value length of 10000 characters.")
-    }
-
-    // Check if this cipher is being transferred from a personal to an organization vault
-    let transfer_cipher = cipher.organization_uuid.is_none() && data.organization_id.is_some();
-
-    if let Some(org_id) = data.organization_id {
-        match UserOrganization::get(conn, headers.user.uuid, org_id).await? {
-            None => err!("You don't have permission to add item to organization"),
-            Some(org_user) => {
-                if shared_to_collection || org_user.has_full_access() || cipher.is_write_accessible_to_user(conn, headers.user.uuid).await? {
-                    cipher.organization_uuid = Some(org_id);
-                    // After some discussion in PR #1329 re-added the user_uuid = None again.
-                    // TODO: Audit/Check the whole save/update cipher chain.
-                    // Upstream uses the user_uuid to allow a cipher added by a user to an org to still allow the user to view/edit the cipher
-                    // even when the user has hide-passwords configured as there policy.
-                    // Removing the line below would fix that, but we have to check which effect this would have on the rest of the code.
-                    cipher.user_uuid = None;
-                } else {
-                    err!("You don't have permission to add cipher directly to organization")
-                }
-            }
-        }
-    } else {
-        cipher.user_uuid = Some(headers.user.uuid);
-    }
-
-    if let Some(folder_id) = data.folder_id {
-        match Folder::get_with_user(conn, folder_id, headers.user.uuid).await? {
-            Some(_) => (),
-            None => err!("Folder doesn't exist"),
-        }
-    }
-
+/// Replaces the encrypted content of `cipher` (and the names and keys of its attachments) with
+/// `data`, without saving the cipher or touching its owner, folder or other per-user state.
+pub async fn apply_cipher_content(cipher: &mut Cipher, mut data: CipherData, conn: &Conn) -> Result<()> {
     // Modify attachments name and keys when rotating
-    if let Some(attachments) = data.attachments2 {
+    if let Some(attachments) = data.attachments2.take() {
         for (id, attachment) in attachments {
             let mut saved_att = match Attachment::get(conn, id).await? {
                 Some(att) => att,
@@ -443,6 +418,18 @@ pub async fn update_cipher_from_data(
             f.as_object_mut().unwrap().remove("response");
         });
         json_data
+    }
+
+    if let Some(blob) = data.blob() {
+        // The name lives inside the blob; the column can't be null, so it's left empty.
+        cipher.name = String::new();
+        cipher.notes = None;
+        cipher.fields = None;
+        cipher.password_history = None;
+        cipher.data = blob;
+        cipher.key = data.key;
+        cipher.reprompt = data.reprompt;
+        return Ok(());
     }
 
     let type_data_opt = match data.r#type {
@@ -485,19 +472,95 @@ pub async fn update_cipher_from_data(
     }
 
     cipher.key = data.key;
-    cipher.name = data.name;
+    cipher.name = data.name.unwrap_or_default();
     cipher.notes = data.notes;
     cipher.fields = data.fields.map(_clean_cipher_data);
     cipher.data = type_data;
     cipher.password_history = data.password_history.map(serde_json::from_value).transpose().ise()?.unwrap_or_default();
     cipher.reprompt = data.reprompt;
+    Ok(())
+}
+
+pub async fn update_cipher_from_data(
+    cipher: &mut Cipher,
+    data: CipherData,
+    headers: &Headers,
+    shared_to_collection: bool,
+    conn: &mut AutoTxn,
+    ut: UpdateType,
+) -> Result<()> {
+    enforce_personal_ownership_policy(Some(&data), headers, conn).await?;
+
+    // Check that the client isn't updating an existing cipher with stale data.
+    if let Some(dt) = data.last_known_revision_date
+        && cipher.updated_at.signed_duration_since(dt).num_seconds() > 1
+    {
+        err!("The client copy of this cipher is out of date. Resync the client and try again.");
+    }
+
+    if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.organization_id {
+        err!("Organization mismatch. Please resync the client before updating the cipher")
+    }
+
+    if let Some(note) = &data.notes
+        && note.len() > 10_000
+    {
+        err!("The field Notes exceeds the maximum encrypted value length of 10000 characters.")
+    }
+    if let Err((_, message)) = data.validate_content() {
+        err!(message)
+    }
+
+    // Check if this cipher is being transferred from a personal to an organization vault
+    let transfer_cipher = cipher.organization_uuid.is_none() && data.organization_id.is_some();
+
+    if let Some(org_id) = data.organization_id {
+        match UserOrganization::get(conn, headers.user.uuid, org_id).await? {
+            None => err!("You don't have permission to add item to organization"),
+            Some(org_user) => {
+                if shared_to_collection || org_user.has_full_access() || cipher.is_write_accessible_to_user(conn, headers.user.uuid).await? {
+                    cipher.organization_uuid = Some(org_id);
+                    // After some discussion in PR #1329 re-added the user_uuid = None again.
+                    // TODO: Audit/Check the whole save/update cipher chain.
+                    // Upstream uses the user_uuid to allow a cipher added by a user to an org to still allow the user to view/edit the cipher
+                    // even when the user has hide-passwords configured as there policy.
+                    // Removing the line below would fix that, but we have to check which effect this would have on the rest of the code.
+                    cipher.user_uuid = None;
+                } else {
+                    err!("You don't have permission to add cipher directly to organization")
+                }
+            }
+        }
+    } else {
+        cipher.user_uuid = Some(headers.user.uuid);
+    }
+
+    if let Some(folder_id) = data.folder_id {
+        match Folder::get_with_user(conn, folder_id, headers.user.uuid).await? {
+            Some(_) => (),
+            None => err!("Folder doesn't exist"),
+        }
+    }
+
+    // Refused before anything is written: the item would be unreadable for every client.
+    if data.organization_id.is_none()
+        && let (Some(cipher_key), Some(user_key)) = (&data.encrypted_by_key_id, &headers.user.key_id)
+        && cipher_key != user_key
+    {
+        err!("Cipher was not encrypted with the current user key. Please try again.")
+    }
+
+    let folder_id = data.folder_id;
+    let favorite = data.favorite;
+    let archived_date = data.archived_date;
+    apply_cipher_content(cipher, data, conn).await?;
 
     cipher.save(conn).await?;
-    cipher.move_to_folder(conn, data.folder_id, headers.user.uuid).await?;
-    if let Some(favorite) = data.favorite {
+    cipher.move_to_folder(conn, folder_id, headers.user.uuid).await?;
+    if let Some(favorite) = favorite {
         cipher.set_favorite(conn, favorite, headers.user.uuid).await?;
     }
-    if let Some(archived_at) = data.archived_date {
+    if let Some(archived_at) = archived_date {
         Archive::save(conn, headers.user.uuid, cipher.uuid, archived_at).await?;
     }
 
@@ -571,7 +634,7 @@ pub async fn post_ciphers_import(mut conn: AutoTxn, headers: Headers, data: Json
         let folder_uuid = relations_map.get(&index).and_then(|i| Some(folders.get(*i)?.uuid));
         cipher_data.folder_id = folder_uuid;
 
-        let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
+        let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone().unwrap_or_default());
         update_cipher_from_data(&mut cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await?;
     }
 
@@ -634,6 +697,7 @@ pub async fn put_cipher_partial(conn: AutoTxn, Path(uuid): Path<Uuid>, headers: 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionsAdminData {
+    #[serde(alias = "CollectionIds")]
     collection_ids: Vec<Uuid>,
 }
 
@@ -722,7 +786,9 @@ pub async fn put_cipher_share(mut conn: AutoTxn, Path(uuid): Path<Uuid>, headers
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareSelectedCipherData {
+    #[serde(alias = "Ciphers")]
     ciphers: Vec<CipherData>,
+    #[serde(alias = "CollectionIds")]
     collection_ids: Vec<Uuid>,
 }
 
@@ -1848,6 +1914,27 @@ mod tests {
         assert_eq!(vj["object"], "optionalCipherDetails", "v2 should return an envelope: {}", v2.body);
         assert_eq!(vj["unavailable"], false);
         assert_eq!(vj["cipher"]["id"], id, "envelope should carry the cipher: {}", v2.body);
+
+        // The Android app spells this one in PascalCase.
+        client.put(&format!("/api/ciphers/{id}/collections_v2"), json!({ "CollectionIds": [col2] })).await.assert_ok();
+        assert_eq!(client.get(&format!("/api/ciphers/{id}")).await.json()["collectionIds"], json!([col2]));
+    }
+
+    #[tokio::test]
+    async fn bulk_share_from_android() {
+        let client = TestClient::register_and_login().await;
+        let org_id = client.create_org("Bulk").await["id"].as_str().unwrap().to_string();
+        let collection = client.create_org_collection(&org_id, "2.col|mac").await;
+        let id = client.create_login_cipher("2.mine|mac").await["id"].as_str().unwrap().to_string();
+
+        let body = json!({
+            "Ciphers": [{ "Id": id, "type": 1, "organizationId": org_id, "name": "2.ours|mac", "login": {} }],
+            "CollectionIds": [collection],
+        });
+        client.put("/api/ciphers/share", body).await.assert_ok();
+        let shared = client.get(&format!("/api/ciphers/{id}")).await.json();
+        assert_eq!(shared["organizationId"], org_id);
+        assert_eq!(shared["name"], "2.ours|mac");
     }
 
     // Personal ciphers expose a permissions object clients use to gate delete/restore.

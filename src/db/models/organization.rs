@@ -29,6 +29,8 @@ pub struct UserOrganization {
     pub atype: UserOrgType,
     pub reset_password_key: Option<String>,
     pub revoked: bool,
+    /// Set while `reset_password_key` still wraps the member's v1 user key, see `User::v2_upgrade_token`.
+    pub v2_upgrade_token: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -96,6 +98,7 @@ impl From<Row> for UserOrganization {
             atype: UserOrgType::from_repr(row.get(5)).unwrap_or(UserOrgType::Unknown),
             reset_password_key: row.get(6),
             revoked: row.get(7),
+            v2_upgrade_token: row.get("v2_upgrade_token"),
         }
     }
 }
@@ -224,6 +227,7 @@ impl UserOrganization {
             atype: UserOrgType::User,
             reset_password_key: None,
             revoked: false,
+            v2_upgrade_token: None,
         }
     }
 
@@ -500,14 +504,15 @@ impl UserOrganization {
     }
 
     pub async fn save(&self, conn: &Conn) -> Result<()> {
-        conn.execute(r"INSERT INTO user_organizations (user_uuid, organization_uuid, access_all, akey, status, atype, reset_password_key, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_uuid, organization_uuid) DO UPDATE
+        conn.execute(r"INSERT INTO user_organizations (user_uuid, organization_uuid, access_all, akey, status, atype, reset_password_key, revoked, v2_upgrade_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (user_uuid, organization_uuid) DO UPDATE
         SET
         access_all = EXCLUDED.access_all,
         akey = EXCLUDED.akey,
         status = EXCLUDED.status,
         atype = EXCLUDED.atype,
         reset_password_key = EXCLUDED.reset_password_key,
-        revoked = EXCLUDED.revoked", &[
+        revoked = EXCLUDED.revoked,
+        v2_upgrade_token = EXCLUDED.v2_upgrade_token", &[
             &self.user_uuid,
             &self.organization_uuid,
             &self.access_all,
@@ -516,6 +521,7 @@ impl UserOrganization {
             &(self.atype as i32),
             &self.reset_password_key,
             &self.revoked,
+            &self.v2_upgrade_token,
         ]).await.ise()?;
         User::flag_revision_for(conn, self.user_uuid).await.ise()?;
         Ok(())

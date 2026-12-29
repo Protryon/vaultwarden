@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     CONFIG,
-    api::UpdateType,
+    api::{LogOutReason, UpdateType},
     db::{Cipher, Conn, Device, Folder, User},
     util::{format_date, get_reqwest_client},
 };
@@ -223,12 +223,16 @@ pub async fn push_auth_response(user_uuid: Uuid, auth_request_uuid: Uuid, device
     Ok(())
 }
 
-pub async fn push_logout(user: &User, acting_device_uuid: Option<Uuid>, conn: &Conn) -> Result<()> {
+pub async fn push_logout(user: &User, acting_device_uuid: Option<Uuid>, reason: Option<LogOutReason>, conn: &Conn) -> Result<()> {
     let device = match acting_device_uuid {
         Some(uuid) => Device::find_by_uuid_and_user(conn, uuid, user.uuid).await?,
         None => None,
     };
-    tokio::task::spawn(send_to_push_relay(relay_message(UpdateType::LogOut, user.uuid, device.as_ref(), user_payload(user.uuid, Utc::now()))));
+    let mut payload = user_payload(user.uuid, Utc::now());
+    if let Some(reason) = reason {
+        payload["reason"] = json!(reason as i32);
+    }
+    tokio::task::spawn(send_to_push_relay(relay_message(UpdateType::LogOut, user.uuid, device.as_ref(), payload)));
     Ok(())
 }
 

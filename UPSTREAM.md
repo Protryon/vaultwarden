@@ -66,6 +66,15 @@ change — re-anchor before acting.
   Blocked on the real gap: there is no org-level 2FA provider storage, so org-enforced Duo can't
   exist to be emitted. Harmless until then (the catch-all skips it gracefully, as dani does).
   Ours: [identity/mod.rs](src/api/identity/mod.rs). **dani: partial** (also a graceful skip).
+- **[MED] A11 — No `PUT /accounts/update-temp-password`.** After an admin resets a member's
+  password we return `ForcePasswordReset: true`, but the endpoint clients then call to set the new
+  one is a 404. **dani: no**.
+- **[LOW] A12 — No `POST /accounts/key-management/regenerate-keys`.** Clients use it to repair a
+  corrupt RSA key pair; it also has to un-confirm the user's organizations. **dani: no**.
+- **[LOW] A13 — v2 accounts aren't refused to clients that can't open them.** BW checks a minimum
+  client version at login; we let the client fail on its own. **dani: yes**.
+- **[LOW] A14 — Key rotation supports master-password unlock only.** Trusted devices, passkey unlock
+  and Key Connector don't exist here, so there is nothing of theirs to rotate.
 
 ---
 
@@ -148,9 +157,9 @@ change — re-anchor before acting.
   mark-read/delete; v2026.6.2 ships a notification-center UI, so it surfaces empty/erroring
   (compounded by E3, and the config doc still advertises a `notifications` URL). Ours:
   [notifications/mod.rs:107](src/api/notifications/mod.rs#L107). **dani: no**.
-- **[LOW] E8 — Logout push payload `{userId,date}` vs BW `{userId, reason?}`.** Inert today
-  (clients re-auth on userId); forward-compat gap on logout-reason. Ours:
-  [push/mod.rs:201](src/push/mod.rs#L201). **dani: partial** (same `{userId,date}`).
+- **[LOW] E8 — Logout push payload `{userId,date}` vs BW `{userId, reason?}`.** `reason` is only
+  sent for a v2 upgrade rotation (KeyRotation); a KDF change doesn't send its reason, so other
+  sessions log out instead of re-syncing. Ours: [push/mod.rs](src/push/mod.rs).
 
 ---
 

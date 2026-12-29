@@ -12,12 +12,14 @@ use crate::{
     api::{PasswordData, UpdateType, ws_anonymous_subscriptions, ws_users},
     auth::{ClientHeaders, Headers, decode_delete, decode_invite, decode_verify_email},
     crypto,
-    db::{AuthRequest, Cipher, DB, Device, EmergencyAccess, EventType, Folder, Invitation, Send, User, UserKdfType, UserOrgStatus, UserOrganization},
+    db::{AuthRequest, Cipher, DB, Device, EmergencyAccess, EventType, Folder, Invitation, KeyId, User, UserKdfType, UserOrgStatus, UserOrganization},
     events::log_user_event,
     mail,
     push::{register_push_device, unregister_push_device},
     util::AutoTxn,
 };
+
+use super::key_management::AccountKeysData;
 
 pub fn route(router: Router) -> Router {
     router
@@ -30,11 +32,11 @@ pub fn route(router: Router) -> Router {
         .post("/accounts/profile", post_profile)
         .put("/accounts/avatar", put_avatar)
         .get("/users/:uuid/public-key", get_public_keys)
+        .get("/accounts/keys", get_keys)
         .post("/accounts/keys", post_keys)
         .post("/accounts/password", post_password)
         .post("/accounts/kdf", post_kdf)
         .post("/accounts/key", post_rotatekey)
-        .post("/accounts/key-management/rotate-user-account-keys", post_rotate_account_keys)
         .post("/accounts/security-stamp", post_sstamp)
         .post("/accounts/email-token", post_email_token)
         .post("/accounts/email", post_email)
@@ -245,6 +247,8 @@ pub struct RegisterData {
     credentials: MasterPasswordCredentials,
     #[serde(alias = "userAsymmetricKeys")]
     keys: Option<KeysData>,
+    // Sent instead of `keys` when the client registers a v2 account.
+    account_keys: Option<AccountKeysData>,
     master_password_hint: Option<String>,
     name: Option<String>,
     token: Option<String>,
@@ -261,6 +265,7 @@ pub struct SetPasswordData {
     credentials: MasterPasswordCredentials,
     #[serde(alias = "userAsymmetricKeys")]
     keys: Option<KeysData>,
+    account_keys: Option<AccountKeysData>,
     master_password_hint: Option<String>,
     #[allow(dead_code)]
     #[serde(rename = "orgIdentifier")]
@@ -294,11 +299,14 @@ struct LegacyCredentials {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct V2Credentials {
+    // The Android app sends these two in PascalCase
+    #[serde(alias = "MasterPasswordAuthentication")]
     master_password_authentication: MasterPasswordAuthentication,
+    #[serde(alias = "MasterPasswordUnlock")]
     master_password_unlock: MasterPasswordUnlock,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct KdfData {
     #[serde(alias = "kdfType")]
@@ -314,9 +322,12 @@ struct KdfData {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct MasterPasswordAuthentication {
+    // The Android app sends these in PascalCase
+    #[serde(alias = "Kdf")]
     kdf: KdfData,
+    #[serde(alias = "Salt")]
     salt: String,
-    #[serde(alias = "masterPasswordAuthenticationHash")]
+    #[serde(alias = "masterPasswordAuthenticationHash", alias = "MasterPasswordAuthenticationHash")]
     hash: String,
 }
 
@@ -327,6 +338,7 @@ struct MasterPasswordUnlock {
     salt: String,
     #[serde(alias = "masterKeyWrappedUserKey")]
     key: String,
+    contained_key_id: Option<KeyId>,
 }
 
 impl MasterPasswordCredentials {
@@ -343,6 +355,13 @@ impl MasterPasswordCredentials {
         match self {
             Self::Legacy(c) => &c.key,
             Self::V2(c) => &c.master_password_unlock.key,
+        }
+    }
+
+    fn key_id(&self) -> Option<KeyId> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::V2(c) => c.master_password_unlock.contained_key_id.clone(),
         }
     }
 
@@ -364,7 +383,7 @@ impl MasterPasswordCredentials {
         if let Self::V2(c) = self {
             let a = &c.master_password_authentication;
             let u = &c.master_password_unlock;
-            if a.kdf.kdf != u.kdf.kdf || a.kdf.kdf_iterations != u.kdf.kdf_iterations || a.salt != email || u.salt != email {
+            if a.kdf != u.kdf || a.salt != email || u.salt != email {
                 err!("Invalid master password credentials");
             }
         }
@@ -375,7 +394,9 @@ impl MasterPasswordCredentials {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct KeysData {
+    #[serde(alias = "EncryptedPrivateKey")]
     encrypted_private_key: String,
+    #[serde(alias = "PublicKey")]
     public_key: String,
 }
 
@@ -419,6 +440,7 @@ pub async fn register(conn: AutoTxn, data: Json<RegisterData>) -> Result<Json<Va
 
     // Reject inconsistent v2 credential bodies before we touch the account.
     data.credentials.validate(&email)?;
+    let account_keys = data.account_keys.take().map(AccountKeysData::validate).transpose()?;
 
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
     // This also prevents issues with very long usernames causing to large JWT's. See #2419
@@ -496,9 +518,16 @@ pub async fn register(conn: AutoTxn, data: Json<RegisterData>) -> Result<Json<Va
         user.name = name;
     }
 
-    if let Some(keys) = data.keys {
-        user.private_key = Some(keys.encrypted_private_key);
-        user.public_key = Some(keys.public_key);
+    match (account_keys.filter(|k| k.v2.is_some()), data.keys) {
+        (Some(account_keys), _) => {
+            account_keys.apply(&mut user);
+            user.key_id = data.credentials.key_id();
+        }
+        (None, Some(keys)) => {
+            user.private_key = Some(keys.encrypted_private_key);
+            user.public_key = Some(keys.public_key);
+        }
+        (None, None) => {}
     }
 
     // A verified email-verification token counts as confirming the address.
@@ -579,6 +608,7 @@ pub async fn post_set_password(headers: Headers, data: Json<SetPasswordData>) ->
 
     // Reject inconsistent v2 credential bodies before we touch the account.
     data.credentials.validate(&user.email)?;
+    let account_keys = data.account_keys.map(AccountKeysData::validate_v2).transpose()?;
 
     let (kdf_type, kdf_iter, kdf_mem, kdf_para) = data.credentials.kdf();
     if let Some(kdf_iter) = kdf_iter {
@@ -598,7 +628,10 @@ pub async fn post_set_password(headers: Headers, data: Json<SetPasswordData>) ->
     user.set_password(data.credentials.master_password_hash(), Some(data.credentials.user_key().to_string()), false, routes, &conn).await?;
     user.password_hint = password_hint;
 
-    if let Some(keys) = data.keys {
+    if let Some(account_keys) = account_keys {
+        account_keys.apply(&mut user);
+        user.key_id = data.credentials.key_id();
+    } else if let Some(keys) = data.keys {
         user.private_key = Some(keys.encrypted_private_key);
         user.public_key = Some(keys.public_key);
     }
@@ -685,13 +718,55 @@ pub async fn get_public_keys(Path(uuid): Path<Uuid>, _headers: Headers) -> Resul
     })))
 }
 
-pub async fn post_keys(headers: Headers, data: Json<KeysData>) -> Result<Json<Value>> {
-    let data: KeysData = data.0;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostKeysData {
+    #[serde(flatten)]
+    keys: Option<KeysData>,
+    // Supersedes `keys` when both are sent.
+    account_keys: Option<AccountKeysData>,
+    user_key_id: Option<KeyId>,
+}
+
+pub async fn get_keys(headers: Headers) -> Result<Json<Value>> {
+    let user = headers.user;
+
+    // Clients read a 404 as "no key pair yet", and offer to create one.
+    if user.private_key.is_none() || user.public_key.is_none() {
+        err_code!("User has no key pair", axol::http::StatusCode::NotFound)
+    }
+
+    Ok(Json(json!({
+        "key": (!user.akey.is_empty()).then_some(&user.akey),
+        "publicKey": user.public_key,
+        "privateKey": user.private_key,
+        "accountKeys": user.account_keys_json(),
+        "object": "keys"
+    })))
+}
+
+pub async fn post_keys(headers: Headers, data: Json<PostKeysData>) -> Result<Json<Value>> {
+    let data = data.0;
 
     let mut user = headers.user;
 
-    user.private_key = Some(data.encrypted_private_key);
-    user.public_key = Some(data.public_key);
+    // Only for an account that has no keys yet: replacing them would make everything encrypted
+    // with the old ones unreadable. That is what a key rotation is for.
+    if user.private_key.is_some() || user.public_key.is_some() {
+        err!("User has existing keypair")
+    }
+
+    match (data.account_keys, data.keys) {
+        (Some(account_keys), _) => {
+            account_keys.validate_v2()?.apply(&mut user);
+            user.key_id = data.user_key_id;
+        }
+        (None, Some(keys)) => {
+            user.private_key = Some(keys.encrypted_private_key);
+            user.public_key = Some(keys.public_key);
+        }
+        (None, None) => err!("The PublicKey and EncryptedPrivateKey fields are required."),
+    }
     let conn = DB.get().await.ise()?;
 
     user.save(&conn).await?;
@@ -709,9 +784,65 @@ pub async fn post_keys(headers: Headers, data: Json<KeysData>) -> Result<Json<Va
 #[serde(rename_all = "camelCase")]
 pub struct ChangePassData {
     master_password_hash: String,
-    new_master_password_hash: String,
     master_password_hint: Option<String>,
+    #[serde(flatten)]
+    new_credentials: NewCredentialsData,
+}
+
+/// A user's own replacement for their master password: flat from older clients, nested from newer
+/// ones. Some clients send both, and then the nested form counts.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewCredentialsData {
+    new_master_password_hash: Option<String>,
+    key: Option<String>,
+    authentication_data: Option<MasterPasswordAuthentication>,
+    unlock_data: Option<MasterPasswordUnlock>,
+}
+
+struct NewCredentials {
+    master_password_hash: String,
     key: String,
+    /// Only the nested form has one.
+    kdf: Option<KdfData>,
+}
+
+impl NewCredentialsData {
+    fn validate(self, user: &User) -> Result<NewCredentials> {
+        match self {
+            Self {
+                authentication_data: Some(authentication),
+                unlock_data: Some(unlock),
+                ..
+            } => {
+                if authentication.kdf != unlock.kdf {
+                    err!("KDF settings must be equal for authentication and unlock")
+                }
+                if authentication.salt != user.email || unlock.salt != user.email {
+                    err!("Invalid master password salt")
+                }
+                // Only a key rotation replaces the user key itself.
+                if user.key_id.is_some() && unlock.contained_key_id.is_some() && user.key_id != unlock.contained_key_id {
+                    err!("The user key can't be changed here")
+                }
+                Ok(NewCredentials {
+                    master_password_hash: authentication.hash,
+                    key: unlock.key,
+                    kdf: Some(unlock.kdf),
+                })
+            }
+            Self {
+                new_master_password_hash: Some(master_password_hash),
+                key: Some(key),
+                ..
+            } => Ok(NewCredentials {
+                master_password_hash,
+                key,
+                kdf: None,
+            }),
+            _ => err!("The new master password is missing"),
+        }
+    }
 }
 
 pub async fn post_password(headers: Headers, data: Json<ChangePassData>) -> Result<()> {
@@ -720,6 +851,18 @@ pub async fn post_password(headers: Headers, data: Json<ChangePassData>) -> Resu
 
     if !user.check_valid_password(&data.master_password_hash) {
         err!("Invalid password")
+    }
+
+    let new = data.new_credentials.validate(&user)?;
+    let current_kdf = KdfData {
+        kdf: user.client_kdf_type,
+        kdf_iterations: user.client_kdf_iter,
+        kdf_memory: user.client_kdf_memory,
+        kdf_parallelism: user.client_kdf_parallelism,
+    };
+    // Storing a hash made with other settings than the ones we advertise would lock the user out.
+    if new.kdf.is_some_and(|kdf| kdf != current_kdf) {
+        err!("Changing the KDF settings is not possible when changing the password")
     }
 
     user.password_hint = clean_password_hint(&data.master_password_hint);
@@ -731,8 +874,8 @@ pub async fn post_password(headers: Headers, data: Json<ChangePassData>) -> Resu
     log_user_event(EventType::UserChangedPassword, user.uuid, headers.device.atype, Utc::now(), headers.ip, &mut conn).await?;
 
     user.set_password(
-        &data.new_master_password_hash,
-        Some(data.key),
+        &new.master_password_hash,
+        Some(new.key),
         true,
         Some(vec![String::from("post_rotatekey"), String::from("get_contacts"), String::from("get_public_keys")]),
         &conn,
@@ -752,14 +895,11 @@ pub async fn post_password(headers: Headers, data: Json<ChangePassData>) -> Resu
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeKdfData {
-    kdf: i32,
-    kdf_iterations: i32,
-    kdf_memory: Option<i32>,
-    kdf_parallelism: Option<i32>,
-
+    #[serde(flatten)]
+    kdf: Option<KdfData>,
     master_password_hash: String,
-    new_master_password_hash: String,
-    key: String,
+    #[serde(flatten)]
+    new_credentials: NewCredentialsData,
 }
 
 pub async fn post_kdf(headers: Headers, data: Json<ChangeKdfData>) -> Result<()> {
@@ -770,27 +910,32 @@ pub async fn post_kdf(headers: Headers, data: Json<ChangeKdfData>) -> Result<()>
         err!("Invalid password")
     }
 
-    if data.kdf == UserKdfType::Pbkdf2 as i32 && data.kdf_iterations < 100_000 {
+    let new = data.new_credentials.validate(&user)?;
+    let Some(kdf) = new.kdf.or(data.kdf) else {
+        err!("The KDF settings are missing")
+    };
+
+    if kdf.kdf == UserKdfType::Pbkdf2 as i32 && kdf.kdf_iterations < 100_000 {
         err!("PBKDF2 KDF iterations must be at least 100000.")
     }
 
-    if data.kdf == UserKdfType::Argon2id as i32 {
-        if data.kdf_iterations < 1 {
+    if kdf.kdf == UserKdfType::Argon2id as i32 {
+        if kdf.kdf_iterations < 1 {
             err!("Argon2 KDF iterations must be at least 1.")
         }
-        if let Some(m) = data.kdf_memory {
+        if let Some(m) = kdf.kdf_memory {
             if !(15..=1024).contains(&m) {
                 err!("Argon2 memory must be between 15 MB and 1024 MB.")
             }
-            user.client_kdf_memory = data.kdf_memory;
+            user.client_kdf_memory = kdf.kdf_memory;
         } else {
             err!("Argon2 memory parameter is required.")
         }
-        if let Some(p) = data.kdf_parallelism {
+        if let Some(p) = kdf.kdf_parallelism {
             if !(1..=16).contains(&p) {
                 err!("Argon2 parallelism must be between 1 and 16.")
             }
-            user.client_kdf_parallelism = data.kdf_parallelism;
+            user.client_kdf_parallelism = kdf.kdf_parallelism;
         } else {
             err!("Argon2 parallelism parameter is required.")
         }
@@ -798,10 +943,10 @@ pub async fn post_kdf(headers: Headers, data: Json<ChangeKdfData>) -> Result<()>
         user.client_kdf_memory = None;
         user.client_kdf_parallelism = None;
     }
-    user.client_kdf_iter = data.kdf_iterations;
-    user.client_kdf_type = data.kdf;
+    user.client_kdf_iter = kdf.kdf_iterations;
+    user.client_kdf_type = kdf.kdf;
     let conn = DB.get().await.ise()?;
-    user.set_password(&data.new_master_password_hash, Some(data.key), true, None, &conn).await?;
+    user.set_password(&new.master_password_hash, Some(new.key), true, None, &conn).await?;
 
     user.save(&conn).await?;
 
@@ -812,9 +957,9 @@ pub async fn post_kdf(headers: Headers, data: Json<ChangeKdfData>) -> Result<()>
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UpdateFolderData {
-    id: Uuid,
-    name: String,
+pub struct UpdateFolderData {
+    pub id: Uuid,
+    pub name: String,
 }
 
 use super::ciphers::CipherData;
@@ -834,6 +979,10 @@ pub async fn post_rotatekey(mut conn: AutoTxn, headers: Headers, data: Json<KeyD
 
     if !headers.user.check_valid_password(&data.master_password_hash) {
         err!("Invalid password")
+    }
+    // This request can't carry the signature keys, which would stay wrapped with the old user key.
+    if headers.user.v2_keys.is_some() {
+        err!("This client is too old to rotate the keys of this account. Please update it.")
     }
 
     // Validate the import before continuing
@@ -874,6 +1023,7 @@ pub async fn post_rotatekey(mut conn: AutoTxn, headers: Headers, data: Json<KeyD
     let mut user = headers.user;
 
     user.akey = data.key;
+    user.key_id = None;
     user.private_key = Some(data.private_key);
     user.reset_security_stamp(&conn).await?;
 
@@ -882,173 +1032,6 @@ pub async fn post_rotatekey(mut conn: AutoTxn, headers: Headers, data: Json<KeyD
     // Prevent loging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
     // Adding the device uuid will prevent this.
-    ws_users().send_logout(&user, &conn, Some(headers.device.uuid)).await?;
-
-    conn.commit().await?;
-    Ok(())
-}
-
-// The current (v2) key-rotation request shape. Bitwarden moved rotation to
-// POST /accounts/key-management/rotate-user-account-keys with this body; the legacy
-// POST /accounts/key (KeyData / post_rotatekey above) is kept for older clients.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RotateKeyData {
-    account_unlock_data: RotateAccountUnlockData,
-    account_keys: RotateAccountKeys,
-    account_data: RotateAccountData,
-    old_master_key_authentication_hash: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RotateAccountUnlockData {
-    emergency_access_unlock_data: Vec<RotateEmergencyAccessData>,
-    master_password_unlock_data: RotateMasterPasswordUnlockData,
-    organization_account_recovery_unlock_data: Vec<RotateResetPasswordData>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RotateMasterPasswordUnlockData {
-    kdf_type: i32,
-    kdf_iterations: i32,
-    kdf_parallelism: Option<i32>,
-    kdf_memory: Option<i32>,
-    email: String,
-    master_key_authentication_hash: String,
-    master_key_encrypted_user_key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RotateAccountKeys {
-    user_key_encrypted_account_private_key: String,
-    account_public_key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RotateAccountData {
-    ciphers: Vec<CipherData>,
-    folders: Vec<UpdateFolderData>,
-    sends: Vec<super::sends::SendData>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RotateEmergencyAccessData {
-    id: Uuid,
-    key_encrypted: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RotateResetPasswordData {
-    organization_id: Uuid,
-    reset_password_key: String,
-}
-
-pub async fn post_rotate_account_keys(mut conn: AutoTxn, headers: Headers, data: Json<RotateKeyData>) -> Result<()> {
-    let RotateKeyData {
-        account_unlock_data,
-        account_keys,
-        account_data,
-        old_master_key_authentication_hash,
-    } = data.0;
-    let RotateAccountUnlockData {
-        emergency_access_unlock_data,
-        master_password_unlock_data: mpu,
-        organization_account_recovery_unlock_data,
-    } = account_unlock_data;
-
-    if !headers.user.check_valid_password(&old_master_key_authentication_hash) {
-        err!("Invalid password")
-    }
-
-    // The KDF settings, email, and asymmetric keypair are not rotated; refuse if the client
-    // tries to change them, which would leave the account in an inconsistent state.
-    if headers.user.client_kdf_type != mpu.kdf_type
-        || headers.user.client_kdf_iter != mpu.kdf_iterations
-        || headers.user.client_kdf_memory != mpu.kdf_memory
-        || headers.user.client_kdf_parallelism != mpu.kdf_parallelism
-        || headers.user.email != mpu.email
-    {
-        err!("Changing the kdf variant or email is not supported during key rotation")
-    }
-    if headers.user.public_key.as_ref() != Some(&account_keys.account_public_key) {
-        err!("Changing the asymmetric keypair is not possible during key rotation")
-    }
-
-    // Validate the ciphers before mutating anything (mirrors the import path).
-    Cipher::validate_cipher_data(&account_data.ciphers)?;
-
-    let user_uuid = headers.user.uuid;
-
-    // Re-key folders.
-    for folder_data in account_data.folders {
-        let mut saved_folder = match Folder::get_with_user(&conn, folder_data.id, user_uuid).await? {
-            Some(folder) => folder,
-            None => err!("Folder doesn't exist"),
-        };
-        saved_folder.name = folder_data.name;
-        saved_folder.save(&conn).await?;
-    }
-
-    // Re-key emergency access grants.
-    for ea_data in emergency_access_unlock_data {
-        let mut ea = match EmergencyAccess::get_with_grantor(&conn, ea_data.id, user_uuid).await? {
-            Some(ea) => ea,
-            None => err!("Emergency access doesn't exist or is not owned by the user"),
-        };
-        ea.key_encrypted = Some(ea_data.key_encrypted);
-        ea.save(&conn).await?;
-    }
-
-    // Re-key organization account-recovery (reset password) keys.
-    for rp_data in organization_account_recovery_unlock_data {
-        let mut membership = match UserOrganization::get(&conn, user_uuid, rp_data.organization_id).await? {
-            Some(m) => m,
-            None => err!("Reset password key doesn't exist"),
-        };
-        membership.reset_password_key = Some(rp_data.reset_password_key);
-        membership.save(&conn).await?;
-    }
-
-    // Re-key sends.
-    for send_data in account_data.sends {
-        let send_id = send_data.id.ok_or(Error::NotFound)?;
-        let mut send = match Send::get_for_user(&conn, send_id, user_uuid).await? {
-            Some(send) => send,
-            None => err!("Send doesn't exist"),
-        };
-        super::sends::apply_send_rotation(&mut send, send_data)?;
-        send.save(&conn).await?;
-    }
-
-    // Re-key personal ciphers.
-    use super::ciphers::update_cipher_from_data;
-    for cipher_data in account_data.ciphers {
-        // Only the user's own ciphers are re-keyed; org ciphers use the org key.
-        if cipher_data.organization_id.is_some() {
-            continue;
-        }
-        let mut saved_cipher = match Cipher::get_for_user_writable(&conn, user_uuid, cipher_data.id.ok_or(Error::NotFound)?).await? {
-            Some(cipher) => cipher,
-            None => err!("Cipher doesn't exist"),
-        };
-        // UpdateType::None: the security stamp is reset below, forcing every other session to
-        // re-sync, so per-cipher websocket updates would be redundant and racy.
-        update_cipher_from_data(&mut saved_cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await?;
-    }
-
-    // Finally, swap the user's key material and master-password hash.
-    let mut user = headers.user;
-    user.private_key = Some(account_keys.user_key_encrypted_account_private_key);
-    user.set_password(&mpu.master_key_authentication_hash, Some(mpu.master_key_encrypted_user_key), true, None, &conn).await?;
-    user.save(&conn).await?;
-
-    // Log every other session out (the session that issued the rotation is spared).
     ws_users().send_logout(&user, &conn, Some(headers.device.uuid)).await?;
 
     conn.commit().await?;
@@ -1743,9 +1726,21 @@ mod tests {
 
     #[tokio::test]
     async fn update_encryption_keys() {
-        let client = TestClient::register_and_login().await;
+        let mut client = TestClient::new().await;
+        let registration = json!({
+            "email": client.email,
+            "kdf": 0,
+            "kdfIterations": 600_000,
+            "key": client.akey,
+            "masterPasswordHash": client.master_password_hash,
+        });
+        client.post("/identity/accounts/register", registration).await.assert_ok();
+        client.login().await;
+        assert!(client.get("/api/accounts/profile").await.json()["accountKeys"].is_null(), "no keys yet");
+        client.get("/api/accounts/keys").await.assert_status(404);
 
-        let resp = client.post("/api/accounts/keys", json!({ "encryptedPrivateKey": "2.newpriv|mac", "publicKey": "newpublickey" })).await;
+        // In the Android app's casing
+        let resp = client.post("/api/accounts/keys", json!({ "EncryptedPrivateKey": "2.newpriv|mac", "PublicKey": "newpublickey" })).await;
         resp.assert_ok();
         let j = resp.json();
         assert_eq!(j["privateKey"], "2.newpriv|mac");
@@ -1755,6 +1750,7 @@ mod tests {
         assert_eq!(j["accountKeys"]["object"], "privateKeys");
         assert_eq!(j["accountKeys"]["publicKeyEncryptionKeyPair"]["publicKey"], "newpublickey");
         assert_eq!(j["accountKeys"]["publicKeyEncryptionKeyPair"]["wrappedPrivateKey"], "2.newpriv|mac");
+        assert_eq!(client.get("/api/accounts/keys").await.json(), j);
     }
 
     #[tokio::test]
@@ -1816,6 +1812,64 @@ mod tests {
         let new = login_with_password(&client, new_hash).await;
         new.assert_ok();
         assert!(new.json()["access_token"].as_str().is_some());
+    }
+
+    /// `authentication` and `unlock` the way the Android app sends them, casing included.
+    fn nested_credentials(client: &TestClient, hash: &str, iterations: i32) -> (serde_json::Value, serde_json::Value) {
+        let kdf = json!({ "kdfType": 0, "iterations": iterations });
+        (
+            json!({ "Kdf": kdf, "MasterPasswordAuthenticationHash": hash, "Salt": client.email }),
+            json!({ "salt": client.email, "kdf": kdf, "masterKeyWrappedUserKey": "2.newkey|mac" }),
+        )
+    }
+
+    #[tokio::test]
+    async fn register_from_android() {
+        let mut client = TestClient::new().await;
+        let (authentication, unlock) = nested_credentials(&client, &client.master_password_hash, 600_000);
+        let body = json!({
+            "email": client.email,
+            "userAsymmetricKeys": { "publicKey": client.public_key, "encryptedPrivateKey": client.private_key },
+            "MasterPasswordAuthentication": authentication,
+            "MasterPasswordUnlock": unlock,
+        });
+        client.post("/identity/accounts/register/finish", body).await.assert_ok();
+        client.login().await;
+        assert_eq!(client.get("/api/accounts/profile").await.json()["key"], "2.newkey|mac");
+    }
+
+    #[tokio::test]
+    async fn change_password_and_kdf_with_nested_credentials() {
+        let client = TestClient::register_and_login().await;
+        let current_iterations = client.post("/identity/accounts/prelogin", json!({ "email": client.email })).await.json()["kdfIterations"].as_i64().unwrap();
+        let current_iterations = i32::try_from(current_iterations).unwrap();
+
+        // A password change can't smuggle in other KDF settings.
+        let (authentication, unlock) = nested_credentials(&client, "second", current_iterations + 1);
+        let mut body = json!({ "masterPasswordHash": client.master_password_hash, "authenticationData": authentication, "unlockData": unlock });
+        client.post("/api/accounts/password", body.clone()).await.assert_status(400);
+
+        let (authentication, unlock) = nested_credentials(&client, "second", current_iterations);
+        body["authenticationData"] = authentication;
+        body["unlockData"] = unlock;
+        client.post("/api/accounts/password", body).await.assert_ok();
+        login_with_password(&client, "second").await.assert_ok();
+
+        let mut client = client;
+        client.master_password_hash = "second".into();
+        client.login().await;
+        let (authentication, unlock) = nested_credentials(&client, "third", 700_000);
+        let body = json!({
+            "masterPasswordHash": "second",
+            "newMasterPasswordHash": "third",
+            "key": "2.newkey|mac",
+            "authenticationData": authentication,
+            "unlockData": unlock,
+        });
+        client.post("/api/accounts/kdf", body).await.assert_ok();
+        let prelogin = client.post("/identity/accounts/prelogin", json!({ "email": client.email })).await;
+        assert_eq!(prelogin.json()["kdfIterations"], 700_000);
+        login_with_password(&client, "third").await.assert_ok();
     }
 
     #[tokio::test]

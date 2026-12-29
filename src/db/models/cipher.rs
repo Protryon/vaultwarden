@@ -41,6 +41,12 @@ pub struct Cipher {
     pub key: Option<String>,
 }
 
+/// Whether cipher data is a v2 sealed blob, recognized like Bitwarden does: by a top-level
+/// `format_version` key, which field-level data never has.
+pub fn is_blob_encrypted(data: &Value) -> bool {
+    data.get("format_version").is_some()
+}
+
 #[derive(Clone, Debug)]
 pub struct FullCipher {
     pub cipher: Cipher,
@@ -133,6 +139,10 @@ impl Cipher {
                     format!("Ciphers[{index}].Notes"),
                     serde_json::to_value(["The field Notes exceeds the maximum encrypted value length of 10000 characters."]).unwrap(),
                 );
+            }
+
+            if let Err((field, message)) = cipher.validate_content() {
+                validation_errors.insert(format!("Ciphers[{index}].{field}"), json!([message]));
             }
 
             // Validate the password history if it contains `null` values and if so, return a warning
@@ -423,6 +433,15 @@ impl FullCipher {
             "passport": null,
         });
 
+        // A blob holds the name, notes and everything else inside; the structured fields are null.
+        let is_blob = is_blob_encrypted(&self.cipher.data);
+        if is_blob {
+            json_object["data"] = json!(self.cipher.data.to_string());
+            for key in ["name", "notes", "fields", "passwordHistory"] {
+                json_object[key] = Value::Null;
+            }
+        }
+
         // These values are only needed for user/default syncs
         // Not during an organizational sync like `get_org_details`
         // Skip adding these fields in that case
@@ -440,6 +459,10 @@ impl FullCipher {
                 "delete": !access.read_only,
                 "restore": !access.read_only,
             });
+        }
+
+        if is_blob {
+            return json_object;
         }
 
         let key = match self.cipher.atype {
@@ -661,6 +684,18 @@ impl Cipher {
 
     pub async fn get_for_user_writable(conn: &Conn, user_uuid: Uuid, uuid: Uuid) -> Result<Option<Self>> {
         Ok(conn.query_opt(r"SELECT c.* FROM ciphers c INNER JOIN user_cipher_auth uca ON uca.cipher_uuid = c.uuid AND uca.user_uuid = $1 WHERE uuid = $2 AND NOT uca.read_only", &[&user_uuid, &uuid]).await.ise()?.as_ref().map(Into::<RowSlice<'_>>::into).map(Into::into))
+    }
+
+    /// The user's personal ciphers, trashed ones included.
+    pub async fn find_owned_by_user(conn: &Conn, user_uuid: Uuid) -> Result<Vec<Self>> {
+        Ok(conn
+            .query(r"SELECT * FROM ciphers WHERE user_uuid = $1 AND organization_uuid IS NULL", &[&user_uuid])
+            .await
+            .ise()?
+            .iter()
+            .map(Into::<RowSlice<'_>>::into)
+            .map(Into::into)
+            .collect())
     }
 
     pub async fn delete_owned_by_user(conn: &Conn, user_uuid: Uuid) -> Result<()> {

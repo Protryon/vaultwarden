@@ -313,6 +313,11 @@ pub struct SettingsConfig {
     /// Invitation organization name |> Name shown in the invitation emails that don't come from a specific organization
     #[serde(default = "default_invitation_org_name")]
     pub invitation_org_name: String,
+    /// Client feature flags |> Bitwarden client features to turn on that are off by default, sent to every client as is.
+    /// `pm-27278-v2-password-registration` makes new accounts use Bitwarden's v2 encryption; older clients can't
+    /// open such an account, and it can't be converted back.
+    #[serde(default)]
+    pub client_feature_flags: IndexSet<String>,
     /// Events days retain |> Number of days to retain events stored in the database. If unset, events are kept indefently.
     pub events_days_retain: Option<i64>,
 }

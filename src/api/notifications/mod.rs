@@ -343,16 +343,20 @@ impl WebSocketUsers {
     }
 
     pub async fn send_logout(&self, user: &User, conn: &Conn, acting_device_uuid: Option<Uuid>) -> Result<()> {
-        let data = create_update(
-            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.last_revision(conn).await?))],
-            UpdateType::LogOut,
-            acting_device_uuid,
-        );
+        self.send_logout_with_reason(user, conn, acting_device_uuid, None).await
+    }
+
+    pub async fn send_logout_with_reason(&self, user: &User, conn: &Conn, acting_device_uuid: Option<Uuid>, reason: Option<LogOutReason>) -> Result<()> {
+        let mut payload = vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.last_revision(conn).await?))];
+        if let Some(reason) = reason {
+            payload.push(("Reason".into(), (reason as i32).into()));
+        }
+        let data = create_update(payload, UpdateType::LogOut, acting_device_uuid);
 
         self.send_update(user.uuid, &data).await;
 
         if CONFIG.push.is_some() {
-            push_logout(user, acting_device_uuid, conn).await?;
+            push_logout(user, acting_device_uuid, reason, conn).await?;
         }
         Ok(())
     }
@@ -557,6 +561,13 @@ fn create_ping() -> Vec<u8> {
 }
 
 #[allow(dead_code)]
+/// Lets clients react to a logout push with something milder than logging out.
+// Upstream: PushNotificationLogOutReason.cs
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum LogOutReason {
+    KeyRotation = 1,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum UpdateType {
     SyncCipherUpdate = 0,

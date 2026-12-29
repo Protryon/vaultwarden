@@ -1151,6 +1151,7 @@ async fn accept_invite(
 
                 if master_password_required {
                     user_org.reset_password_key = data.reset_password_key;
+                    user_org.v2_upgrade_token = None;
                 }
 
                 user_org.save(&conn).await?;
@@ -1583,7 +1584,7 @@ async fn post_org_import(mut conn: AutoTxn, Query(query): Query<OrgIdData>, head
 
     let mut ciphers = Vec::new();
     for cipher_data in data.ciphers {
-        let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
+        let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone().unwrap_or_default());
         update_cipher_from_data(&mut cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await.ok();
         ciphers.push(cipher);
     }
@@ -2697,9 +2698,10 @@ async fn get_reset_password_details(
         "kdfIterations":user.client_kdf_iter,
         "kdfMemory":user.client_kdf_memory,
         "kdfParallelism":user.client_kdf_parallelism,
+        "masterPasswordSalt": user.email,
         "resetPasswordKey":org_user.reset_password_key,
         "encryptedPrivateKey":org.private_key,
-
+        "v2UpgradeToken": org_user.v2_upgrade_token,
     })))
 }
 
@@ -2764,6 +2766,7 @@ async fn put_reset_password_enrollment(
     }
 
     org_user.reset_password_key = reset_request.reset_password_key;
+    org_user.v2_upgrade_token = None;
     org_user.save(&conn).await?;
 
     let log_id = if org_user.reset_password_key.is_some() {

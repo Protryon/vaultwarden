@@ -3,12 +3,14 @@ mod ciphers;
 mod emergency_access;
 mod events;
 mod folders;
+mod key_management;
 mod organizations;
 mod public;
 mod sends;
 pub mod two_factor;
 
 pub use ciphers::CipherData;
+pub use key_management::add_user_key_options;
 
 use axol::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,7 @@ pub fn route() -> Router {
 
     router = ciphers::route(router);
     router = accounts::route(router);
+    router = key_management::route(router);
     router = two_factor::route(router);
     router = sends::route(router);
     router = organizations::route(router);
@@ -180,6 +183,7 @@ async fn version() -> Json<&'static str> {
 }
 
 async fn config() -> Json<Value> {
+    let feature_states: serde_json::Map<String, Value> = CONFIG.settings.client_feature_flags.iter().map(|flag| (flag.clone(), json!(true))).collect();
     let domain = &*PUBLIC_NO_TRAILING_SLASH;
     Json(json!({
         "version": VW_VERSION,
@@ -195,6 +199,7 @@ async fn config() -> Json<Value> {
           "notifications": format!("{domain}/notifications"),
           "sso": "", // TODO?
         },
+        "featureStates": feature_states,
         "object": "config",
     }))
 }

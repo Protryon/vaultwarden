@@ -21,7 +21,9 @@ use super::{_generate_recover_code, UserVerify, mint_user_verification_token};
 #[derive(Deserialize)]
 #[allow(non_snake_case)]
 pub struct SendEmailLoginData {
+    #[serde(alias = "email")]
     Email: String,
+    #[serde(alias = "masterPasswordHash")]
     MasterPasswordHash: String,
 }
 
