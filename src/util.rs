@@ -67,8 +67,9 @@ pub async fn app_headers(uri: Uri, mut res: Response) -> Response {
               https://api.pwnedpasswords.com \
               https://api.2fa.directory \
               https://app.simplelogin.io/api/ \
-              https://app.anonaddy.com/api/ \
+              https://app.addy.io/api/ \
               https://api.fastmail.com/ \
+              https://api.forwardemail.net \
               ;\
             ",
             icon_service_csp = &*ICON_SERVICE_CSP,

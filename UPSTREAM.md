@@ -23,7 +23,7 @@ effort:
 - **MED** — degraded behavior, missing fields newer clients read, or type coercion issues.
 - **LOW** — cosmetic / conformance / forward-compat; the client works without it.
 
-Severities assume the web-vault the Dockerfile bundles, **v2026.6.2**.
+Severities assume the web-vault the Dockerfile bundles, **v2026.11.5**.
 
 **This file tracks pending work only.** Findings are removed once implemented — the code and
 git history are the record of what was fixed, so an item's absence here means it is either done
@@ -66,13 +66,12 @@ change — re-anchor before acting.
   Blocked on the real gap: there is no org-level 2FA provider storage, so org-enforced Duo can't
   exist to be emitted. Harmless until then (the catch-all skips it gracefully, as dani does).
   Ours: [identity/mod.rs](src/api/identity/mod.rs). **dani: partial** (also a graceful skip).
-- **[MED] A11 — No `PUT /accounts/update-temp-password`.** After an admin resets a member's
-  password we return `ForcePasswordReset: true`, but the endpoint clients then call to set the new
-  one is a 404. **dani: no**.
 - **[LOW] A12 — No `POST /accounts/key-management/regenerate-keys`.** Clients use it to repair a
   corrupt RSA key pair; it also has to un-confirm the user's organizations. **dani: no**.
 - **[LOW] A13 — v2 accounts aren't refused to clients that can't open them.** BW checks a minimum
   client version at login; we let the client fail on its own. **dani: yes**.
+- **[LOW] A15 — No login with a passkey.** `GET /webauthn` is always empty, and the web vault's buttons
+  for it are hidden in `vaultwarden.scss.hbs`. Passkeys as a second factor do work.
 - **[LOW] A14 — Key rotation supports master-password unlock only.** Trusted devices, passkey unlock
   and Key Connector don't exist here, so there is nothing of theirs to rotate.
 
@@ -81,15 +80,16 @@ change — re-anchor before acting.
 ## Organizations + Public
 
 - **[MED] O3 — `to_json_user_details` missing member fields.** Omits `externalId`,
-  `avatarColor`, `ssoBound`, `permissions`, `accessSecretsManager`, `hasMasterPassword`,
-  `usesKeyConnector`, `managedByOrganization`/`claimedByOrganization`, `creationDate`,
-  `revocationReason`; embedded `collections` lack `manage`. Ours:
+  `permissions`, `creationDate` and `revocationReason`. Ours:
   [organization.rs:375](src/db/models/organization.rs#L375). **dani: no** (dani emits most).
 - **[MED] O4 — Collection response missing `type`, `manage`, `unmanaged`, real `externalId`.**
   `externalId` is hardcoded null (no DB column); `type` (shared/default-user), `manage`,
   `unmanaged` never emitted. Ours: [collection.rs:84](src/db/models/collection.rs#L84),
   [organizations.rs:346](src/api/core/organizations.rs#L346). **dani: partial** (real
   `externalId` + `manage`; no `type`).
+- **[LOW] O11 — No default collection ("My Items") per member.** With the policy that centralizes the
+  ownership of items, clients send a name for it (`defaultUserCollectionName`), which we ignore. Members
+  have to pick one of the shared collections. **dani: yes**.
 - **[LOW] O7 — Public/directory-connector API largely unimplemented.** Only `ldap_import`
   exists; no public members/groups/collections/policies CRUD. Ours:
   [public.rs](src/api/core/public.rs). **dani: partial** (dani implements the full public API).
@@ -106,17 +106,13 @@ change — re-anchor before acting.
 
 ## Sends + Emergency Access
 
-- **[LOW] S3 — Email-restricted Sends unimplemented.** A non-blank `emails` is refused rather
+- **[LOW] S3 — Email-restricted Sends unimplemented.** The Send controls policy can't require them either. A non-blank `emails` is refused rather
   than silently dropped, so nothing is unsafe, but the feature itself — per-recipient emailed
   OTP, `emails` stored and round-tripped on the Send — doesn't exist. Ours:
   [sends.rs](src/api/core/sends.rs). **dani: no** (also refuses).
 - **[MED] S4 — `authType` missing from Send-access response.** Anonymous access payload can't
   advertise which challenge is required. Ours: [send.rs:191](src/db/models/send.rs#L191).
   **dani: no** (both omit).
-- **[MED] S5 — Emergency-access takeover response missing `salt`.** BW returns grantor MP
-  `salt` alongside kdf/`keyEncrypted` for the master-password-unlock flow. (Careful: our
-  `User.salt` is a server hashing salt, not BW's email-derived MP salt.) Ours:
-  [emergency_access.rs:525](src/api/core/emergency_access.rs#L525). **dani: no**.
 - **[LOW] S7 — Grantee details emit zero-UUID/empty strings instead of null when absent.**
   Ours: [emergency_access.rs:116](src/db/models/emergency_access.rs#L116). **dani: no** (omits row).
 - **[LOW] S8 — Send-access `id` is raw UUID, not base64 accessId.** Internally consistent with
@@ -153,10 +149,8 @@ change — re-anchor before acting.
   status; new clients prefer it, fall back to `policies`). Accepted-not-confirmed members may
   miss policies. (`unofficialServer:true` is a correct vaultwarden extension.) Ours:
   [ciphers.rs:142](src/api/core/ciphers.rs#L142). **dani: no**.
-- **[MED] E7 — Notification-center REST endpoints absent.** No `GET /notifications` or
-  mark-read/delete; v2026.6.2 ships a notification-center UI, so it surfaces empty/erroring
-  (compounded by E3, and the config doc still advertises a `notifications` URL). Ours:
-  [notifications/mod.rs:107](src/api/notifications/mod.rs#L107). **dani: no**.
+- **[LOW] E7 — Notification center is a stub.** `GET /notifications` is always empty, and there is no
+  mark-read/delete, as we never create a notification (see E3). **dani: no**.
 - **[LOW] E8 — Logout push payload `{userId,date}` vs BW `{userId, reason?}`.** `reason` is only
   sent for a v2 upgrade rotation (KeyRotation); a KDF change doesn't send its reason, so other
   sessions log out instead of re-syncing. Ours: [push/mod.rs](src/push/mod.rs).
@@ -165,9 +159,9 @@ change — re-anchor before acting.
 
 ## Suggested triage order
 
-Last re-triaged 2026-07-26 for web-vault **v2026.6.2**.
+Last re-triaged 2026-12-29 for web-vault **v2026.11.5**.
 
-1. **Visible feature/field gaps on the new client** — notification center (**E3/E7**), member/
+1. **Visible feature/field gaps on the new client** — live updates (**E3**), member/
    collection fields (**O3/O4**), sync `policiesNew` (**E6**, though the `policies` fallback
    still works).
 2. **Remaining conformance/forward-compat** — the LOW two-factor/cipher/send/org/event items
