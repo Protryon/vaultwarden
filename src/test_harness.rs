@@ -354,7 +354,7 @@ impl TestResponse {
 pub struct TestClient {
     http: reqwest::Client,
     base: &'static str,
-    token: Option<String>,
+    pub token: Option<String>,
     pub email: String,
     pub master_password_hash: String,
     pub akey: String,
@@ -599,7 +599,7 @@ impl TestClient {
         trusted.assert_ok();
         let id = trusted.json()["data"].as_array().expect("trusted list")[0]["id"].as_str().expect("emergency access id").to_string();
 
-        self.post(&format!("/api/emergency-access/{id}/confirm"), json!({ "Key": "2.eakey|mac" })).await.assert_ok();
+        self.post(&format!("/api/emergency-access/{id}/confirm"), json!({ "key": "2.eakey|mac" })).await.assert_ok();
         id.parse().expect("emergency access uuid")
     }
 

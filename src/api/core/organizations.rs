@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 use serde_with::serde_as;
 use uuid::Uuid;
 
+use super::accounts::NewCredentialsData;
+use super::two_factor::remove_from_orgs_requiring_2fa;
 use crate::api::{PasswordData, UpdateType, ws_users};
 use crate::auth::{Headers, ManagerHeaders, ManagerHeadersLoose, OrgAdminHeaders, OrgHeaders, OrgOwnerHeaders, decode_invite};
 use crate::db::{
-    Cipher, Collection, CollectionCipher, CollectionGroup, CollectionUser, Conn, DB, EventType, FullCipher, Group, GroupUser, Invitation, OrgPolicyErr,
-    OrgPolicyType, Organization, OrganizationApiKey, OrganizationPolicy, TwoFactor, User, UserOrgStatus, UserOrgType, UserOrganization,
+    Cipher, Collection, CollectionCipher, CollectionGroup, CollectionUser, Conn, DB, Device, EventType, FullCipher, Group, GroupUser, Invitation, KeyId,
+    OrgPolicyErr, OrgPolicyType, Organization, OrganizationApiKey, OrganizationPolicy, TwoFactor, User, UserOrgStatus, UserOrgType, UserOrganization,
 };
 use crate::events::log_event;
 use crate::util::AutoTxn;
@@ -44,7 +46,9 @@ pub fn route(router: Router) -> Router {
         .get("/organizations/:org_uuid/collections/:col_id/details", get_org_collection_detail)
         .get("/organizations/:org_uuid/collections/:col_id/users", get_collection_users)
         .put("/organizations/:org_uuid/collections/:col_id/users", put_collection_users)
+        .post("/organizations/:org_uuid/collections/bulk-access", post_bulk_collection_access)
         .get("/ciphers/organization-details", get_org_details)
+        .get("/ciphers/organization-details/assigned", get_assigned_org_details)
         .get("/organizations/:org_uuid/users", get_org_users)
         .get("/organizations/:org_uuid/users/mini-details", get_org_users_mini_details)
         .post("/organizations/:org_uuid/keys", post_org_keys)
@@ -81,7 +85,9 @@ pub fn route(router: Router) -> Router {
         .put("/organizations/:org_uuid/users/:user_id/activate", restore_organization_user)
         .put("/organizations/:org_uuid/users/activate", bulk_restore_organization_user)
         .put("/organizations/:org_uuid/users/:user_id/restore", restore_organization_user)
+        .put("/organizations/:org_uuid/users/:user_id/restore/vnext", restore_organization_user)
         .put("/organizations/:org_uuid/users/restore", bulk_restore_organization_user)
+        .put("/organizations/:org_uuid/users/revoke-self", revoke_self)
         .get("/organizations/:org_uuid/groups", get_groups)
         .get("/organizations/:org_uuid/groups/details", get_groups)
         .post("/organizations/:org_uuid/groups/:group_id", put_group)
@@ -99,16 +105,22 @@ pub fn route(router: Router) -> Router {
         .put("/organizations/:org_uuid/users/:user_id/groups", put_user_groups)
         .post("/organizations/:org_uuid/groups/:group_id/delete-user/:user_id", delete_group_user)
         .delete("/organizations/:org_uuid/groups/:group_id/users/:user_id", delete_group_user)
+        .delete("/organizations/:org_uuid/groups/:group_id/user/:user_id", delete_group_user)
         .get("/organizations/:org_uuid/public-key", get_organization_public_key)
         // Renamed to public-key upstream, kept for older clients.
         .get("/organizations/:org_uuid/keys", get_organization_public_key)
         .put("/organizations/:org_uuid/users/:user_id/reset-password", put_reset_password)
+        .put("/organizations/:org_uuid/users/:user_id/recover-account", put_recover_account)
+        .get("/organizations/:org_uuid/users/keys/pending-v2-upgrades", get_pending_v2_upgrades)
+        .post("/organizations/:org_uuid/users/keys/v2-upgrades", post_v2_upgrades)
+        .get("/organizations/:org_uuid/private-key", get_organization_private_key)
         .get("/organizations/:org_uuid/users/:user_id/reset-password-details", get_reset_password_details)
         .put("/organizations/:org_uuid/users/:user_id/reset-password-enrollment", put_reset_password_enrollment)
         .get("/organizations/:org_uuid/export", get_org_export)
         .post("/organizations/:org_uuid/api-key", api_key)
         .post("/organizations/:org_uuid/rotate-api-key", rotate_api_key)
         .get("/organizations/:org_uuid/billing/vnext/warnings", get_billing_warnings)
+        .get("/organizations/:org_uuid/billing/vnext/self-host/metadata", get_self_host_billing_metadata)
 }
 
 /// The org-scoped header extractors authorize against one organization id; handlers that take the
@@ -161,6 +173,14 @@ async fn get_billing_warnings(Path(org_uuid): Path<Uuid>, _headers: Headers) -> 
         "inactiveSubscription": null,
         "resellerRenewal": null,
         "taxId": null,
+    }))
+}
+
+/// The members page reads this one, and fails to load without it.
+async fn get_self_host_billing_metadata(Path(_org_uuid): Path<Uuid>, _headers: Headers) -> Json<Value> {
+    Json(json!({
+        "isOnSecretsManagerStandalone": false,
+        "organizationOccupiedSeats": 0,
     }))
 }
 
@@ -817,6 +837,80 @@ async fn _get_org_details(org_uuid: Uuid, user_uuid: Uuid, conn: &Conn) -> Resul
     Ok(Value::Array(ciphers_json))
 }
 
+/// What the member can use in the organization: the ciphers of their collections and, for those with
+/// full access, the ones in no collection.
+async fn get_assigned_org_details(Query(data): Query<OrgIdData>, headers: Headers) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
+    let member = UserOrganization::get(&conn, headers.user.uuid, data.organization_id).await?;
+    if member.is_none_or(|m| !m.has_status(UserOrgStatus::Confirmed)) {
+        return Err(Error::NotFound);
+    }
+    let ciphers = FullCipher::find_by_org(&conn, headers.user.uuid, data.organization_id).await?;
+
+    Ok(Json(json!({
+        "data": ciphers.iter().map(|x| x.to_json(true)).collect::<Vec<_>>(),
+        "object": "list",
+        "continuationToken": null,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkCollectionAccessData {
+    collection_ids: HashSet<Uuid>,
+    #[serde(default)]
+    groups: Vec<NewCollectionObjectData>,
+    #[serde(default)]
+    users: Vec<NewCollectionObjectData>,
+}
+
+/// Gives groups and members access to several collections at once, on top of the access others have.
+async fn post_bulk_collection_access(
+    conn: AutoTxn,
+    Path(org_uuid): Path<Uuid>,
+    headers: ManagerHeadersLoose,
+    data: Json<BulkCollectionAccessData>,
+) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
+    let data = data.0;
+    if data.collection_ids.is_empty() {
+        err!("No collections were given")
+    }
+    let collections: Vec<Uuid> = data.collection_ids.into_iter().collect();
+    let headers = ManagerHeaders::from_loose(headers, &collections, &conn).await?;
+    validate_org_groups(&conn, org_uuid, data.groups.iter().map(|g| g.id)).await?;
+
+    let mut users = Vec::with_capacity(data.users.len());
+    for user in data.users {
+        match UserOrganization::get(&conn, user.id, org_uuid).await? {
+            Some(member) if member.access_all => {}
+            Some(_) => users.push(user),
+            None => err!("User is not part of organization"),
+        }
+    }
+
+    for collection_uuid in collections {
+        for group in &data.groups {
+            CollectionGroup::new(collection_uuid, group.id, group.read_only, group.hide_passwords, group.manage).save(&conn).await?;
+        }
+        for user in &users {
+            CollectionUser {
+                user_uuid: user.id,
+                collection_uuid,
+                read_only: user.read_only,
+                hide_passwords: user.hide_passwords,
+                manage: user.manage,
+            }
+            .save(&conn)
+            .await?;
+        }
+        log_event(EventType::CollectionUpdated, collection_uuid, org_uuid, headers.user.uuid, headers.device.atype, Utc::now(), headers.ip, &conn).await?;
+    }
+
+    conn.commit().await?;
+    Ok(())
+}
+
 /// The member list any member may see, as opposed to the management view of [`get_org_users`].
 async fn get_org_users_mini_details(Path(org_uuid): Path<Uuid>, headers: OrgHeaders) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
@@ -1004,7 +1098,7 @@ async fn send_invite(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdmi
                 None => err!("Error looking up organization"),
             };
 
-            mail::send_invite(&email, user.uuid, Some(org_uuid), &org_name, Some(headers.user.email.clone())).await?;
+            mail::send_invite(&user, Some(org_uuid), &org_name, Some(headers.user.email.clone())).await?;
         }
     }
 
@@ -1082,7 +1176,7 @@ async fn _reinvite_user(org_uuid: Uuid, user_id: Uuid, invited_by_email: &str, c
     };
 
     if CONFIG.mail_enabled() {
-        mail::send_invite(&user.email, user.uuid, Some(org_uuid), &org_name, Some(invited_by_email.to_string())).await?;
+        mail::send_invite(&user, Some(org_uuid), &org_name, Some(invited_by_email.to_string())).await?;
     } else {
         let invitation = Invitation::new(&user.email);
         invitation.save(conn).await?;
@@ -1105,7 +1199,8 @@ async fn accept_invite(
     }): Path<OrgUserId>,
     data: Json<AcceptData>,
 ) -> Result<()> {
-    // The web-vault passes org_uuid and org_user_id in the URL, but we are just reading them from the JWT instead
+    // The web-vault passes org_uuid and org_user_id in the URL, but we are just reading them from the JWT instead.
+    // An invitation to the server itself has no organization, and the nil id in its link.
     let data: AcceptData = data.0;
     let claims = decode_invite(&data.token)?;
     let conn = DB.get().await.ise()?;
@@ -1114,7 +1209,7 @@ async fn accept_invite(
         Some(_) => {
             Invitation::take(&conn, &claims.email).await?;
 
-            if claims.sub != user_id || claims.org_uuid != Some(org_uuid) {
+            if claims.sub != user_id || claims.org_uuid.unwrap_or_default() != org_uuid {
                 err!("Mismatch between URL and token");
             }
 
@@ -1322,7 +1417,7 @@ struct EditUserData {
     r#type: UserOrgType,
     collections: Option<Vec<CollectionData>>,
     groups: Option<Vec<Uuid>>,
-    access_all: bool,
+    access_all: Option<bool>,
 }
 
 async fn edit_user(
@@ -1375,7 +1470,9 @@ async fn edit_user(
         }
     }
 
-    user_to_edit.access_all = data.access_all;
+    // Newer clients don't know about `access_all`. It is kept then, but not across a change of role: a
+    // demoted owner would still see everything, and no client would show it.
+    user_to_edit.access_all = data.access_all.unwrap_or(user_to_edit.access_all && user_to_edit.atype == data.r#type);
     user_to_edit.atype = data.r#type;
 
     // Delete all the odd collections
@@ -1385,7 +1482,7 @@ async fn edit_user(
     }
 
     // If no accessAll, add the collections received
-    if !data.access_all {
+    if !user_to_edit.access_all {
         for col in data.collections.iter().flatten() {
             match Collection::find_by_uuid_and_org(&conn, col.id, org_uuid).await? {
                 None => err!("Collection not found in Organization"),
@@ -1538,9 +1635,17 @@ use super::ciphers::update_cipher_from_data;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ImportCollectionData {
+    /// Set when the user picked an existing collection to import into.
+    id: Option<Uuid>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ImportData {
     ciphers: Vec<CipherData>,
-    collections: Vec<NewCollectionData>,
+    collections: Vec<ImportCollectionData>,
     collection_relationships: Vec<RelationsData>,
 }
 
@@ -1564,20 +1669,25 @@ async fn post_org_import(mut conn: AutoTxn, Query(query): Query<OrgIdData>, head
     // TODO: See if we can optimize the whole cipher adding/importing and prevent duplicate code and checks.
     Cipher::validate_cipher_data(&data.ciphers)?;
 
-    let mut collections = Vec::new();
-    for coll in data.collections {
-        let collection = Collection::new(org_uuid, coll.name);
-        if collection.save(&conn).await.is_err() {
-            collections.push(Err(Error::bad_request(crate::error::api_error("Failed to create Collection"))));
-        } else {
-            collections.push(Ok(collection));
-        }
+    if data.collection_relationships.iter().any(|r| r.key >= data.ciphers.len() || r.value >= data.collections.len()) {
+        err!("Invalid collection relationship")
     }
 
-    // Read the relations between collections and ciphers
-    let mut relations = Vec::new();
-    for relation in data.collection_relationships {
-        relations.push((relation.key, relation.value));
+    let mut collections = Vec::with_capacity(data.collections.len());
+    for coll in data.collections {
+        let existing = match coll.id {
+            Some(id) => Collection::get_for_org(&conn, org_uuid, id).await?,
+            None => None,
+        };
+        let collection = match existing {
+            Some(collection) => collection,
+            None => {
+                let collection = Collection::new(org_uuid, coll.name);
+                collection.save(&conn).await?;
+                collection
+            }
+        };
+        collections.push(collection.uuid);
     }
 
     let headers: Headers = headers.into();
@@ -1585,20 +1695,13 @@ async fn post_org_import(mut conn: AutoTxn, Query(query): Query<OrgIdData>, head
     let mut ciphers = Vec::new();
     for cipher_data in data.ciphers {
         let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone().unwrap_or_default());
-        update_cipher_from_data(&mut cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await.ok();
+        update_cipher_from_data(&mut cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await?;
         ciphers.push(cipher);
     }
 
     // Assign the collections
-    for (cipher_index, coll_index) in relations {
-        let cipher_id = ciphers[cipher_index].uuid;
-        let coll = &collections[coll_index];
-        let coll_id = match coll {
-            Ok(coll) => coll.uuid,
-            Err(_) => err!("Failed to assign to collection"),
-        };
-
-        CollectionCipher::save(&conn, cipher_id, coll_id).await?;
+    for relation in data.collection_relationships {
+        CollectionCipher::save(&conn, ciphers[relation.key].uuid, collections[relation.value]).await?;
     }
 
     conn.commit().await?;
@@ -1608,7 +1711,8 @@ async fn post_org_import(mut conn: AutoTxn, Query(query): Query<OrgIdData>, head
 async fn list_policies(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
-    let policies = OrganizationPolicy::find_by_org(&conn, org_uuid).await?;
+    let mut policies = OrganizationPolicy::find_by_org(&conn, org_uuid).await?;
+    OrganizationPolicy::add_send_controls(org_uuid, &mut policies);
     let policies_json: Vec<Value> = policies.iter().map(OrganizationPolicy::to_json).collect();
 
     Ok(Json(json!({
@@ -1699,10 +1803,9 @@ async fn get_policy(
     check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
 
-    let policy = match OrganizationPolicy::find_by_org_and_type(&conn, org_uuid, pol_type).await? {
-        Some(p) => p,
-        None => OrganizationPolicy::new(org_uuid, pol_type, Value::Null),
-    };
+    let mut policies = OrganizationPolicy::find_by_org(&conn, org_uuid).await?;
+    OrganizationPolicy::add_send_controls(org_uuid, &mut policies);
+    let policy = policies.into_iter().find(|p| p.atype == pol_type).unwrap_or_else(|| OrganizationPolicy::new(org_uuid, pol_type, Value::Null));
 
     Ok(Json(policy.to_json()))
 }
@@ -1714,6 +1817,16 @@ struct PolicyData {
     data: Option<Value>,
 }
 
+/// Newer clients wrap the policy, to send metadata next to it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PutPolicyData {
+    Nested {
+        policy: PolicyData,
+    },
+    Flat(PolicyData),
+}
+
 async fn put_policy(
     conn: AutoTxn,
     Path(OrgPolicy {
@@ -1721,9 +1834,24 @@ async fn put_policy(
         pol_type,
     }): Path<OrgPolicy>,
     headers: OrgAdminHeaders,
-    Json(data): Json<PolicyData>,
+    Json(data): Json<PutPolicyData>,
 ) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
+    let (PutPolicyData::Nested {
+        policy: mut data,
+    }
+    | PutPolicyData::Flat(mut data)) = data;
+    match pol_type {
+        OrgPolicyType::SendControls => data.data = Some(OrganizationPolicy::validate_send_controls(data.enabled, data.data)?),
+        OrgPolicyType::FillAssist if data.enabled => {
+            // Clients download their rules for filling in forms from there.
+            let url = data.data.as_ref().and_then(|d| d["rulesUrl"].as_str()).and_then(|url| url::Url::parse(url).ok());
+            if !url.is_some_and(|url| url.scheme() == "https" && url.has_host()) {
+                err!("The URL of the rules has to be a valid HTTPS URL")
+            }
+        }
+        _ => {}
+    }
     // When enabling the TwoFactorAuthentication policy, remove this org's members that do have 2FA
     if pol_type == OrgPolicyType::TwoFactorAuthentication && data.enabled {
         for member in UserOrganization::find_by_org(&conn, org_uuid).await?.into_iter() {
@@ -1801,8 +1929,9 @@ async fn put_policy(
     };
 
     policy.enabled = data.enabled;
-    policy.data = serde_json::to_value(data.data).ise()?;
+    policy.data = data.data.unwrap_or(Value::Null);
     policy.save(&conn).await?;
+    policy.sync_send_policies(&conn).await?;
 
     log_event(EventType::PolicyUpdated, policy.uuid, org_uuid, headers.user.uuid, headers.device.atype, Utc::now(), headers.ip, &conn).await?;
 
@@ -1941,7 +2070,7 @@ async fn import(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHead
                     None => err!("Error looking up organization"),
                 };
 
-                mail::send_invite(&user_data.email, user.uuid, Some(org_uuid), &org_name, Some(headers.user.email.clone())).await?;
+                mail::send_invite(&user, Some(org_uuid), &org_name, Some(headers.user.email.clone())).await?;
             }
         }
     }
@@ -2023,6 +2152,27 @@ async fn revoke_organization_user(
     check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
     _revoke_organization_user(org_uuid, user_id, &headers, &conn).await
+}
+
+/// Lets a member who won't hand their personal items to the organization step out instead, which
+/// clients offer when the organization forbids personal items.
+async fn revoke_self(Path(org_uuid): Path<Uuid>, headers: OrgHeaders) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
+    let conn = DB.get().await.ise()?;
+    let mut member = headers.org_user;
+
+    let policy = OrganizationPolicy::find_by_org_and_type(&conn, org_uuid, OrgPolicyType::PersonalOwnership).await?;
+    // Admins and owners are exempt from the policy.
+    if member.atype >= UserOrgType::Admin || !policy.is_some_and(|p| p.enabled) {
+        err!("User is not eligible for self-revocation. The organization data ownership policy must be enabled and the user must be a confirmed member.")
+    }
+
+    member.revoke();
+    member.save(&conn).await?;
+    log_event(EventType::OrganizationUserSelfRevoked, headers.user.uuid, org_uuid, headers.user.uuid, headers.device.atype, Utc::now(), headers.ip, &conn)
+        .await?;
+    ws_users().send_user_update(UpdateType::SyncOrgKeys, &conn, &headers.user).await?;
+    Ok(())
 }
 
 //TODO: there are a ton of places where identation can be squished
@@ -2173,24 +2323,21 @@ struct GroupRequest {
 }
 
 impl GroupRequest {
-    pub fn to_group(&self, organizations_uuid: Uuid) -> Result<Group> {
-        match self.access_all {
-            Some(access_all_value) => Ok(Group::new(organizations_uuid, self.name.clone(), access_all_value, self.external_id.clone())),
-            _ => err!("Could not convert GroupRequest to Group, because access_all has no value!"),
-        }
+    pub fn to_group(&self, organizations_uuid: Uuid) -> Group {
+        Group::new(organizations_uuid, self.name.clone(), self.access_all.unwrap_or(false), self.external_id.clone())
     }
 
-    pub fn update_group(&self, mut group: Group) -> Result<Group> {
-        match self.access_all {
-            Some(access_all_value) => {
-                group.name = self.name.clone();
-                group.access_all = access_all_value;
-                group.set_external_id(self.external_id.clone());
-
-                Ok(group)
-            }
-            _ => err!("Could not update group, because access_all has no value!"),
+    /// Newer clients don't know about `access_all`, and don't always send the external id. Both stay
+    /// as they are then.
+    pub fn update_group(&self, mut group: Group) -> Group {
+        group.name.clone_from(&self.name);
+        if let Some(access_all) = self.access_all {
+            group.access_all = access_all;
         }
+        if self.external_id.is_some() {
+            group.set_external_id(self.external_id.clone());
+        }
+        group
     }
 
     /// Validate that all the collections and members belong to the provided organization
@@ -2247,7 +2394,7 @@ async fn post_groups(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdmi
 
     let group_request = data.0;
     group_request.validate(org_uuid, &conn).await?;
-    let group = group_request.to_group(org_uuid)?;
+    let group = group_request.to_group(org_uuid);
 
     let group_uuid = group.uuid;
     let out = add_update_group(group, group_request.collections, group_request.users, org_uuid, &headers, &conn).await?;
@@ -2292,7 +2439,7 @@ async fn put_group(
 
     let group_request = data.0;
     group_request.validate(org_uuid, &conn).await?;
-    let updated_group = group_request.update_group(group)?;
+    let updated_group = group_request.update_group(group);
 
     CollectionGroup::delete_all_by_group(&conn, group_id).await?;
     GroupUser::delete_all_by_group(&conn, group_id).await?;
@@ -2588,9 +2735,13 @@ struct OrganizationUserResetPasswordEnrollmentRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OrganizationUserResetPasswordRequest {
-    new_master_password_hash: String,
-    key: String,
+struct RecoverAccountData {
+    #[serde(flatten)]
+    new_credentials: NewCredentialsData,
+    #[serde(default)]
+    reset_master_password: bool,
+    #[serde(default)]
+    reset_two_factor: bool,
 }
 
 async fn get_organization_public_key(Path(org_uuid): Path<Uuid>, headers: Headers) -> Result<Json<Value>> {
@@ -2608,15 +2759,32 @@ async fn get_organization_public_key(Path(org_uuid): Path<Uuid>, headers: Header
     })))
 }
 
-async fn put_reset_password(
-    Path(OrgUserId {
+/// Resets a member's password. Newer clients use [`put_recover_account`].
+async fn put_reset_password(Path(path): Path<OrgUserId>, headers: OrgAdminHeaders, data: Json<RecoverAccountData>) -> Result<()> {
+    let data = RecoverAccountData {
+        reset_master_password: true,
+        reset_two_factor: false,
+        ..data.0
+    };
+    recover_account(path, headers, data).await
+}
+
+async fn put_recover_account(Path(path): Path<OrgUserId>, headers: OrgAdminHeaders, data: Json<RecoverAccountData>) -> Result<()> {
+    recover_account(path, headers, data.0).await
+}
+
+async fn recover_account(
+    OrgUserId {
         org_uuid,
         user_id,
-    }): Path<OrgUserId>,
+    }: OrgUserId,
     headers: OrgAdminHeaders,
-    data: Json<OrganizationUserResetPasswordRequest>,
+    data: RecoverAccountData,
 ) -> Result<()> {
     check_org_id(org_uuid, headers.org_id)?;
+    if !data.reset_master_password && !data.reset_two_factor {
+        err!("At least one recovery action must be requested.")
+    }
     let conn = DB.get().await.ise()?;
 
     let org = match Organization::get(&conn, org_uuid).await? {
@@ -2629,7 +2797,7 @@ async fn put_reset_password(
         None => err!("User to reset isn't member of required organization"),
     };
 
-    let user = match User::get(&conn, org_user.user_uuid).await? {
+    let mut user = match User::get(&conn, org_user.user_uuid).await? {
         Some(user) => user,
         None => err!("User not found"),
     };
@@ -2643,23 +2811,41 @@ async fn put_reset_password(
         err!("Organization user must be confirmed for password reset functionality");
     }
 
+    // Checked before the email below, so that a rejected request doesn't announce a new password.
+    let new_password = if data.reset_master_password {
+        Some(data.new_credentials.validate_keeping_kdf(&user)?)
+    } else {
+        None
+    };
+
     // Sending email before resetting password to ensure working email configuration and the resulting
     // user notification. Also this might add some protection against security flaws and misuse
-    if let Err(e) = mail::send_admin_reset_password(&user.email, &user.name, &org.name).await {
+    if let Err(e) = mail::send_admin_reset_password(&user.email, &user.name, &org.name, data.reset_master_password, data.reset_two_factor).await {
         err!(format!("Error sending user reset password email: {e:#?}"));
     }
 
-    let reset_request = data.0;
-
-    let mut user = user;
-    user.set_password(reset_request.new_master_password_hash.as_str(), Some(reset_request.key), true, None, &conn).await?;
-    // Force the member to change this admin-chosen password the next time they log in.
-    user.force_password_reset = true;
+    if let Some(new) = new_password {
+        user.set_password(&new.master_password_hash, Some(new.key), true, None, &conn).await?;
+        // Force the member to change this admin-chosen password the next time they log in.
+        user.force_password_reset = true;
+    }
+    if data.reset_two_factor {
+        TwoFactor::delete_all_by_user(&conn, user.uuid).await?;
+        Device::clear_twofactor_remember_by_user(&conn, user.uuid).await?;
+        user.totp_recover = None;
+        remove_from_orgs_requiring_2fa(&user, &conn).await?;
+    }
     user.save(&conn).await?;
 
     ws_users().send_logout(&user, &conn, None).await?;
 
-    log_event(EventType::OrganizationUserAdminResetPassword, user_id, org_uuid, headers.user.uuid, headers.device.atype, Utc::now(), headers.ip, &conn).await?;
+    for (reset, event) in
+        [(data.reset_master_password, EventType::OrganizationUserAdminResetPassword), (data.reset_two_factor, EventType::OrganizationUserAdminResetTwoFactor)]
+    {
+        if reset {
+            log_event(event, user_id, org_uuid, headers.user.uuid, headers.device.atype, Utc::now(), headers.ip, &conn).await?;
+        }
+    }
 
     Ok(())
 }
@@ -2735,6 +2921,89 @@ async fn check_reset_password_applicable(org_uuid: Uuid, conn: &Conn) -> Result<
         err!("Reset password policy not enabled");
     }
 
+    Ok(())
+}
+
+async fn get_organization_private_key(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
+    let conn = DB.get().await.ise()?;
+    let org = Organization::get(&conn, org_uuid).await?.ok_or(Error::NotFound)?;
+
+    Ok(Json(json!({
+        "object": "organizationPrivateKey",
+        "privateKey": org.private_key,
+    })))
+}
+
+/// The members whose account recovery key still wraps the user key they had before their upgrade to
+/// v2 encryption. A client of an owner or admin re-wraps them, see [`post_v2_upgrades`].
+async fn get_pending_v2_upgrades(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) -> Result<Json<Value>> {
+    check_org_id(org_uuid, headers.org_id)?;
+    let conn = DB.get().await.ise()?;
+    // Only an owner may recover, and so read the key of, another owner.
+    let include_owners = headers.org_user_type == UserOrgType::Owner;
+    let pending: Vec<Value> = UserOrganization::find_pending_v2_upgrades(&conn, org_uuid, include_owners)
+        .await?
+        .into_iter()
+        .map(|(member, key_id)| {
+            json!({
+                "object": "organizationUserPendingV2Upgrade",
+                "organizationUserId": member.user_uuid,
+                "userKeyId": key_id,
+                "accountRecoveryKey": member.reset_password_key,
+                "v2UpgradeToken": member.v2_upgrade_token,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "object": "list",
+        "data": pending,
+        "continuationToken": null,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V2UpgradesData {
+    upgrades: Vec<V2UpgradeData>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2UpgradeData {
+    organization_user_id: Uuid,
+    /// The key `account_recovery_key` wraps, which must still be the member's.
+    user_key_id: KeyId,
+    /// None when the upgrade token was unusable. The member is no longer enrolled then.
+    account_recovery_key: Option<String>,
+}
+
+async fn post_v2_upgrades(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<V2UpgradesData>) -> Result<()> {
+    check_org_id(org_uuid, headers.org_id)?;
+
+    for upgrade in data.0.upgrades {
+        let member = UserOrganization::get(&conn, upgrade.organization_user_id, org_uuid).await?.ok_or(Error::NotFound)?;
+        if member.atype == UserOrgType::Owner && headers.org_user_type != UserOrgType::Owner {
+            return Err(Error::NotFound);
+        }
+        let withdrawn = upgrade.account_recovery_key.is_none();
+        // Not applied when the member's key or enrollment changed in the meantime.
+        if member.apply_v2_upgrade(&conn, &upgrade.user_key_id, upgrade.account_recovery_key).await? && withdrawn {
+            log_event(
+                EventType::OrganizationUserResetPasswordWithdraw,
+                member.user_uuid,
+                org_uuid,
+                headers.user.uuid,
+                headers.device.atype,
+                Utc::now(),
+                headers.ip,
+                &conn,
+            )
+            .await?;
+        }
+    }
+
+    conn.commit().await?;
     Ok(())
 }
 
@@ -3876,5 +4145,238 @@ mod tests {
         let export = owner.get(&format!("/api/organizations/{org_id}/export")).await;
         export.assert_ok();
         assert!(export.body.contains(cipher["id"].as_str().unwrap()), "export must contain the cipher: {}", export.body);
+    }
+
+    #[tokio::test]
+    async fn bulk_collection_access_adds_to_what_is_there() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("BulkAccess").await["id"].as_str().unwrap().to_string();
+        let a = owner.create_org_collection(&org_id, "2.a|mac").await;
+        let b = owner.create_org_collection(&org_id, "2.b|mac").await;
+        let first = TestClient::register_and_login().await;
+        let second = TestClient::register_and_login().await;
+        owner.add_org_member_scoped(&org_id, &first, &[(&a, false, false)]).await;
+        let second_id = owner.add_org_member_scoped(&org_id, &second, &[]).await;
+
+        let url = format!("/api/organizations/{org_id}/collections/bulk-access");
+        let access = json!({ "id": second_id, "readOnly": true, "hidePasswords": false, "manage": false });
+        let body = json!({ "collectionIds": [a, b], "users": [access], "groups": [] });
+        first.post(&url, body.clone()).await.assert_status(400);
+        owner.post(&url, body).await.assert_ok();
+
+        let names = |sync: serde_json::Value| sync["collections"].as_array().unwrap().len();
+        assert_eq!(names(second.get("/api/sync").await.json()), 2);
+        assert_eq!(names(first.get("/api/sync").await.json()), 1, "the access others had stays");
+
+        // Nothing changes when one of the collections belongs to someone else.
+        let stranger = TestClient::register_and_login().await;
+        let other_org = stranger.create_org("Other").await["id"].as_str().unwrap().to_string();
+        let foreign = stranger.create_org_collection(&other_org, "2.f|mac").await;
+        let access = json!({ "id": second_id, "readOnly": false, "hidePasswords": false, "manage": false });
+        owner.post(&url, json!({ "collectionIds": [a, foreign], "users": [access], "groups": [] })).await.assert_status(400);
+        assert_eq!(names(second.get("/api/sync").await.json()), 2);
+        assert!(second.get("/api/sync").await.json()["collections"].as_array().unwrap().iter().all(|c| c["readOnly"] == true));
+    }
+
+    #[tokio::test]
+    async fn assigned_details_only_list_what_the_member_can_use() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Assigned").await["id"].as_str().unwrap().to_string();
+        let a = owner.create_org_collection(&org_id, "2.a|mac").await;
+        let b = owner.create_org_collection(&org_id, "2.b|mac").await;
+        let visible = owner.create_org_cipher(&org_id, &a, "2.visible|mac").await;
+        owner.create_org_cipher(&org_id, &b, "2.invisible|mac").await;
+        let member = TestClient::register_and_login().await;
+        owner.add_org_member_scoped(&org_id, &member, &[(&a, false, false)]).await;
+
+        let url = format!("/api/ciphers/organization-details/assigned?organizationId={org_id}");
+        let assigned = member.get(&url).await;
+        assigned.assert_ok();
+        assert_eq!(assigned.json()["data"].as_array().unwrap().len(), 1);
+        assert_eq!(assigned.json()["data"][0]["id"], visible["id"]);
+        assert_eq!(owner.get(&url).await.json()["data"].as_array().unwrap().len(), 2);
+        TestClient::register_and_login().await.get(&url).await.assert_status(404);
+    }
+
+    #[tokio::test]
+    async fn restore_vnext_and_billing_metadata() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Vnext").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member(&org_id, &member).await;
+
+        owner.put(&format!("/api/organizations/{org_id}/users/{member_id}/revoke"), json!({})).await.assert_ok();
+        let restore = format!("/api/organizations/{org_id}/users/{member_id}/restore/vnext");
+        owner.put(&restore, json!({ "defaultUserCollectionName": "2.mine|mac" })).await.assert_ok();
+        assert_eq!(owner.get(&format!("/api/organizations/{org_id}/users/{member_id}")).await.json()["status"], 2);
+
+        owner.get(&format!("/api/organizations/{org_id}/billing/vnext/self-host/metadata")).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn revoke_self_needs_the_data_ownership_policy() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("RevokeSelf").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member(&org_id, &member).await;
+        let url = format!("/api/organizations/{org_id}/users/revoke-self");
+
+        member.put(&url, json!(null)).await.assert_status(400);
+        owner.put(&format!("/api/organizations/{org_id}/policies/5"), json!({ "enabled": true, "type": 5, "data": null })).await.assert_ok();
+        owner.put(&url, json!(null)).await.assert_status(400);
+        member.put(&url, json!(null)).await.assert_ok();
+        assert_eq!(owner.get(&format!("/api/organizations/{org_id}/users/{member_id}")).await.json()["status"], -1);
+    }
+
+    #[tokio::test]
+    async fn pending_v2_upgrades_are_rewrapped_once() {
+        const KEY_ID: &str = "00112233445566778899aabbccddeeff";
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("V2Upgrades").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member(&org_id, &member).await;
+        let conn = crate::db::DB.get().await.unwrap();
+        let set_pending = async || {
+            conn.execute("UPDATE users SET key_id = $2 WHERE uuid = $1", &[&member_id, &KEY_ID]).await.unwrap();
+            conn.execute(
+                "UPDATE user_organizations SET reset_password_key = '4.old', v2_upgrade_token = $2 WHERE user_uuid = $1",
+                &[&member_id, &json!({ "wrappedUserKey1": "2.one|mac", "wrappedUserKey2": "7.two" })],
+            )
+            .await
+            .unwrap();
+        };
+        set_pending().await;
+        let stored = async || crate::db::UserOrganization::get(&conn, member_id, org_id.parse().unwrap()).await.unwrap().unwrap().reset_password_key;
+
+        let pending_url = format!("/api/organizations/{org_id}/users/keys/pending-v2-upgrades");
+        let url = format!("/api/organizations/{org_id}/users/keys/v2-upgrades");
+        member.get(&pending_url).await.assert_status(400);
+        let pending = owner.get(&pending_url).await;
+        pending.assert_ok();
+        assert_eq!(pending.json()["data"].as_array().unwrap().len(), 1);
+        let entry = pending.json()["data"][0].clone();
+        assert_eq!(entry["organizationUserId"], json!(member_id));
+        assert_eq!(entry["userKeyId"], KEY_ID);
+        assert_eq!(entry["accountRecoveryKey"], "4.old");
+        assert_eq!(entry["v2UpgradeToken"]["wrappedUserKey2"], "7.two");
+
+        let upgrade =
+            |key_id: &str, key: Option<&str>| json!({ "upgrades": [{ "organizationUserId": member_id, "userKeyId": key_id, "accountRecoveryKey": key }] });
+        // The member rotated their key again in between: the new recovery key would wrap a stale one.
+        owner.post(&url, upgrade("ffeeddccbbaa99887766554433221100", Some("4.stale"))).await.assert_ok();
+        assert_eq!(stored().await.as_deref(), Some("4.old"));
+        owner.post(&url, upgrade(KEY_ID, Some("4.new"))).await.assert_ok();
+        assert_eq!(stored().await.as_deref(), Some("4.new"));
+        assert_eq!(owner.get(&pending_url).await.json()["data"], json!([]));
+        owner.post(&url, upgrade(KEY_ID, Some("4.replayed"))).await.assert_ok();
+        assert_eq!(stored().await.as_deref(), Some("4.new"));
+
+        set_pending().await;
+        owner.post(&url, upgrade(KEY_ID, None)).await.assert_ok();
+        assert_eq!(stored().await, None);
+    }
+
+    #[tokio::test]
+    async fn organization_private_key_is_for_admins() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("PrivateKey").await["id"].as_str().unwrap().to_string();
+        owner.add_org_member(&org_id, &member).await;
+        let url = format!("/api/organizations/{org_id}/private-key");
+        owner.get(&url).await.assert_ok();
+        member.get(&url).await.assert_status(400);
+    }
+
+    // The web vault stopped sending `accessAll` for members and groups.
+    #[tokio::test]
+    async fn omitted_access_all_is_kept_but_not_across_roles() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("AccessAll").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member(&org_id, &member).await;
+        let url = format!("/api/organizations/{org_id}/users/{member_id}");
+        let access_all = async || owner.get(&url).await.json()["accessAll"].clone();
+        let edit = |atype: i32| json!({ "type": atype, "collections": [], "groups": [], "permissions": {} });
+
+        owner.put(&url, json!({ "type": 2, "accessAll": true, "collections": [], "groups": [] })).await.assert_ok();
+        owner.put(&url, edit(2)).await.assert_ok();
+        assert_eq!(access_all().await, true);
+        owner.put(&url, json!({ "type": 0, "accessAll": true, "collections": [], "groups": [] })).await.assert_ok();
+        owner.put(&url, edit(2)).await.assert_ok();
+        assert_eq!(access_all().await, false, "a demoted owner must not keep access to everything");
+    }
+
+    #[tokio::test]
+    async fn group_without_access_all() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Groups").await["id"].as_str().unwrap().to_string();
+        let url = format!("/api/organizations/{org_id}/groups");
+        let created = owner.post(&url, json!({ "name": "G", "collections": [], "users": [] })).await;
+        created.assert_ok();
+        assert_eq!(created.json()["accessAll"], false);
+
+        let group = format!("{url}/{}", created.json()["id"].as_str().unwrap());
+        owner.put(&group, json!({ "name": "G", "accessAll": true, "externalId": "ext", "collections": [], "users": [] })).await.assert_ok();
+        let renamed = owner.put(&group, json!({ "name": "H", "collections": [], "users": [] })).await;
+        renamed.assert_ok();
+        assert_eq!(renamed.json()["name"], "H");
+        assert_eq!(renamed.json()["accessAll"], true);
+        assert_eq!(renamed.json()["externalId"], "ext");
+    }
+
+    // The items of a Bitwarden export carry the date of their last change.
+    #[tokio::test]
+    async fn exported_items_can_be_imported() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Import").await["id"].as_str().unwrap().to_string();
+        let cipher = |name: &str| {
+            json!({
+                "type": 2, "name": name, "secureNote": { "type": 0 }, "organizationId": null, "folderId": null,
+                "lastKnownRevisionDate": "2024-01-02T03:04:05.678Z",
+            })
+        };
+
+        let personal = json!({ "folders": [], "folderRelationships": [], "ciphers": [cipher("2.mine|mac")] });
+        owner.post("/api/ciphers/import", personal).await.assert_ok();
+        let shared =
+            json!({ "collections": [{ "name": "2.col|mac" }], "collectionRelationships": [{ "key": 0, "value": 0 }], "ciphers": [cipher("2.ours|mac")] });
+        owner.post(&format!("/api/ciphers/import-organization?organizationId={org_id}"), shared).await.assert_ok();
+
+        let sync = owner.get("/api/sync").await.json();
+        let mut names: Vec<_> = sync["ciphers"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["2.mine|mac", "2.ours|mac"]);
+
+        // Into a collection that is already there.
+        let collection = sync["collections"].as_array().unwrap().iter().find(|c| c["name"] == "2.col|mac").unwrap();
+        let import = |relation: usize| {
+            json!({
+                "collections": [{ "id": collection["id"], "name": "2.col|mac" }],
+                "collectionRelationships": [{ "key": 0, "value": relation }],
+                "ciphers": [cipher("2.more|mac")],
+            })
+        };
+        let url = format!("/api/ciphers/import-organization?organizationId={org_id}");
+        owner.post(&url, import(1)).await.assert_status(400);
+        owner.post(&url, import(0)).await.assert_ok();
+        let after = owner.get("/api/sync").await.json();
+        assert_eq!(after["collections"].as_array().unwrap().len(), sync["collections"].as_array().unwrap().len());
+        let more = after["ciphers"].as_array().unwrap().iter().find(|c| c["name"] == "2.more|mac").unwrap();
+        assert_eq!(more["collectionIds"], json!([collection["id"]]));
+    }
+
+    #[tokio::test]
+    async fn policy_can_be_wrapped() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Policies").await["id"].as_str().unwrap().to_string();
+        let url = format!("/api/organizations/{org_id}/policies/8");
+
+        let wrapped = json!({ "policy": { "enabled": true, "data": { "autoEnrollEnabled": true } }, "metadata": null });
+        owner.put(&url, wrapped).await.assert_ok();
+        let policy = owner.get(&url).await.json();
+        assert_eq!((&policy["enabled"], &policy["data"]["autoEnrollEnabled"]), (&json!(true), &json!(true)));
+
+        owner.put(&url, json!({ "enabled": false, "data": null })).await.assert_ok();
+        assert_eq!(owner.get(&url).await.json()["enabled"], false);
     }
 }

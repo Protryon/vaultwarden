@@ -47,10 +47,17 @@ pub fn route(router: Router) -> Router {
         .post("/ciphers/:uuid/collections_v2", post_collections_v2)
         .put("/ciphers/:uuid/collections-admin", post_collections)
         .post("/ciphers/:uuid/collections-admin", post_collections)
+        // Collections were renamed to shared folders upstream.
+        .put("/ciphers/:uuid/shared-folders", post_shared_folders)
+        .put("/ciphers/:uuid/shared-folders_v2", post_shared_folders_v2)
+        .put("/ciphers/:uuid/shared-folders-admin", post_shared_folders)
+        .post("/ciphers/bulk-shared-folders", post_bulk_collections)
+        .post("/ciphers/bulk-collections", post_bulk_collections)
         .put("/ciphers/:uuid/share", put_cipher_share)
         .post("/ciphers/:uuid/share", put_cipher_share)
         .put("/ciphers/share", put_cipher_share_selected)
         .get("/ciphers/:uuid/attachment/:attachment_id", get_attachment)
+        .get("/ciphers/:uuid/attachment/:attachment_id/admin", get_attachment)
         .post("/ciphers/:uuid/attachment/v2", post_attachment_v2)
         .post("/ciphers/:uuid/attachment/:attachment_id", post_attachment_v2_data)
         .post("/ciphers/:uuid/attachment", post_attachment)
@@ -75,6 +82,7 @@ pub fn route(router: Router) -> Router {
         .put("/ciphers/:uuid/restore", restore_cipher_put)
         .put("/ciphers/:uuid/restore-admin", restore_cipher_put)
         .put("/ciphers/restore", restore_cipher_selected)
+        .put("/ciphers/restore-admin", restore_cipher_selected)
         .put("/ciphers/:uuid/archive", archive_cipher_put)
         .put("/ciphers/archive", archive_cipher_selected)
         .put("/ciphers/:uuid/unarchive", unarchive_cipher_put)
@@ -491,8 +499,10 @@ pub async fn update_cipher_from_data(
 ) -> Result<()> {
     enforce_personal_ownership_policy(Some(&data), headers, conn).await?;
 
-    // Check that the client isn't updating an existing cipher with stale data.
-    if let Some(dt) = data.last_known_revision_date
+    // Check that the client isn't updating an existing cipher with stale data. Imported ones are new, and
+    // carry the date from the export.
+    if ut != UpdateType::None
+        && let Some(dt) = data.last_known_revision_date
         && cipher.updated_at.signed_duration_since(dt).num_seconds() > 1
     {
         err!("The client copy of this cipher is out of date. Resync the client and try again.");
@@ -697,8 +707,92 @@ pub async fn put_cipher_partial(conn: AutoTxn, Path(uuid): Path<Uuid>, headers: 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionsAdminData {
-    #[serde(alias = "CollectionIds")]
+    #[serde(alias = "CollectionIds", alias = "sharedFolderIds")]
     collection_ids: Vec<Uuid>,
+}
+
+/// The shared folder routes answer with the new name of `collectionIds`. The SDK behind them still
+/// reads the old one, so both are sent.
+fn add_shared_folder_ids(cipher: &mut Value) {
+    if let Some(ids) = cipher.get("collectionIds").cloned() {
+        cipher["sharedFolderIds"] = ids;
+    }
+}
+
+pub async fn post_shared_folders(conn: AutoTxn, Path(uuid): Path<Uuid>, headers: Headers, data: Json<CollectionsAdminData>) -> Result<Json<Value>> {
+    let mut cipher = post_collections_inner(conn, uuid, headers, data.0).await?;
+    add_shared_folder_ids(&mut cipher);
+    Ok(Json(cipher))
+}
+
+pub async fn post_shared_folders_v2(conn: AutoTxn, path: Path<Uuid>, headers: Headers, data: Json<CollectionsAdminData>) -> Result<Json<Value>> {
+    let mut response = post_collections_v2(conn, path, headers, data).await?.0;
+    add_shared_folder_ids(&mut response["cipher"]);
+    Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkCollectionsData {
+    organization_id: Uuid,
+    cipher_ids: HashSet<Uuid>,
+    #[serde(alias = "sharedFolderIds")]
+    collection_ids: HashSet<Uuid>,
+    #[serde(default, alias = "removeSharedFolders")]
+    remove_collections: bool,
+}
+
+/// Adds the ciphers to the collections, or takes them out of them. All or nothing.
+pub async fn post_bulk_collections(conn: AutoTxn, headers: Headers, data: Json<BulkCollectionsData>) -> Result<()> {
+    let data = data.0;
+
+    for id in &data.collection_ids {
+        let collection = Collection::get_for_user_writable(&conn, headers.user.uuid, *id).await?;
+        if collection.is_none_or(|c| c.organization_uuid != data.organization_id) {
+            err_code!("Resource not found", "User does not have access to a collection", StatusCode::NotFound);
+        }
+    }
+
+    let mut ciphers = Vec::with_capacity(data.cipher_ids.len());
+    for id in &data.cipher_ids {
+        let cipher = Cipher::get(&conn, *id).await?.filter(|c| c.organization_uuid == Some(data.organization_id));
+        let Some(cipher) = cipher else {
+            err_code!("Resource not found", "Cipher not found in the organization", StatusCode::NotFound);
+        };
+        // Whoever can't see the passwords could otherwise move the item to where they can.
+        if cipher.get_access_restrictions(&conn, headers.user.uuid).await?.is_none_or(|access| access.read_only || access.hide_passwords) {
+            err_code!("Resource not found", "User may not change the collections of a cipher", StatusCode::NotFound);
+        }
+        ciphers.push(cipher);
+    }
+
+    for cipher in &ciphers {
+        for collection in &data.collection_ids {
+            if data.remove_collections {
+                CollectionCipher::delete(&conn, cipher.uuid, *collection).await?;
+            } else {
+                CollectionCipher::save(&conn, cipher.uuid, *collection).await?;
+            }
+        }
+        log_event(
+            EventType::CipherUpdatedCollections,
+            cipher.uuid,
+            data.organization_id,
+            headers.user.uuid,
+            headers.device.atype,
+            Utc::now(),
+            headers.ip,
+            &conn,
+        )
+        .await?;
+    }
+    let conn = conn.commit().await?;
+
+    for cipher in &ciphers {
+        let users = cipher.get_auth_users(&conn).await?;
+        ws_users().send_cipher_update(UpdateType::SyncCipherUpdate, cipher, &users, headers.device.uuid, None, &conn).await?;
+    }
+    Ok(())
 }
 
 async fn post_collections_inner(conn: AutoTxn, uuid: Uuid, headers: Headers, data: CollectionsAdminData) -> Result<Value> {
@@ -2175,5 +2269,70 @@ mod tests {
         let details = details.json();
         assert_eq!(details["data"].as_array().unwrap().len(), 1, "org view must list it once: {details}");
         assert_eq!(details["data"][0]["id"], id);
+    }
+
+    // Web vault 2026.11 calls collections shared folders.
+    #[tokio::test]
+    async fn shared_folder_routes_change_collections() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("SharedFolders").await["id"].as_str().unwrap().to_string();
+        let a = owner.create_org_collection(&org_id, "2.a|mac").await;
+        let b = owner.create_org_collection(&org_id, "2.b|mac").await;
+        let id = owner.create_org_cipher(&org_id, &a, "2.item|mac").await["id"].as_str().unwrap().to_string();
+        let sorted = |v: &serde_json::Value| {
+            let mut ids: Vec<String> = v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        let mut both = vec![a.clone(), b.clone()];
+        both.sort();
+
+        let moved = owner.put(&format!("/api/ciphers/{id}/shared-folders_v2"), json!({ "sharedFolderIds": [a, b] })).await;
+        moved.assert_ok();
+        assert_eq!(sorted(&moved.json()["cipher"]["sharedFolderIds"]), both);
+        assert_eq!(sorted(&moved.json()["cipher"]["collectionIds"]), both);
+        for route in ["shared-folders", "shared-folders-admin"] {
+            let moved = owner.put(&format!("/api/ciphers/{id}/{route}"), json!({ "sharedFolderIds": [b] })).await;
+            moved.assert_ok();
+            assert_eq!(moved.json()["sharedFolderIds"], json!([b]), "{route}");
+        }
+
+        let bulk =
+            |ids: &[&String], remove: bool| json!({ "organizationId": org_id, "cipherIds": [id], "sharedFolderIds": ids, "removeSharedFolders": remove });
+        owner.post("/api/ciphers/bulk-shared-folders", bulk(&[&a], false)).await.assert_ok();
+        assert_eq!(sorted(&owner.get(&format!("/api/ciphers/{id}")).await.json()["collectionIds"]), both);
+        owner.post("/api/ciphers/bulk-shared-folders", bulk(&[&b], true)).await.assert_ok();
+        assert_eq!(owner.get(&format!("/api/ciphers/{id}")).await.json()["collectionIds"], json!([a]));
+    }
+
+    #[tokio::test]
+    async fn bulk_collections_needs_write_access_to_both_sides() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("BulkCollections").await["id"].as_str().unwrap().to_string();
+        let readable = owner.create_org_collection(&org_id, "2.readable|mac").await;
+        let hidden = owner.create_org_collection(&org_id, "2.hidden|mac").await;
+        let writable = owner.create_org_collection(&org_id, "2.writable|mac").await;
+        let other_org = owner.create_org("Elsewhere").await["id"].as_str().unwrap().to_string();
+        let foreign = owner.create_org_collection(&other_org, "2.foreign|mac").await;
+
+        let member = TestClient::register_and_login().await;
+        // (collection, read only, hide passwords)
+        owner.add_org_member_scoped(&org_id, &member, &[(&readable, true, false), (&hidden, false, true), (&writable, false, false)]).await;
+        let mut ids = Vec::new();
+        for collection in [&readable, &hidden, &writable] {
+            ids.push(owner.create_org_cipher(&org_id, collection, "2.item|mac").await["id"].as_str().unwrap().to_string());
+        }
+        let body = |cipher: &str, collection: &str| json!({ "organizationId": org_id, "cipherIds": [cipher], "collectionIds": [collection], "removeCollections": false });
+
+        // Neither a read-only item, nor one whose password the member can't see.
+        member.post("/api/ciphers/bulk-collections", body(&ids[0], &writable)).await.assert_status(404);
+        member.post("/api/ciphers/bulk-collections", body(&ids[1], &writable)).await.assert_status(404);
+        member.post("/api/ciphers/bulk-collections", body(&ids[2], &readable)).await.assert_status(404);
+        owner.post("/api/ciphers/bulk-collections", body(&ids[2], &foreign)).await.assert_status(404);
+        TestClient::register_and_login().await.post("/api/ciphers/bulk-collections", body(&ids[2], &writable)).await.assert_status(404);
+        for (id, collection) in ids.iter().zip([&readable, &hidden, &writable]) {
+            assert_eq!(owner.get(&format!("/api/ciphers/{id}")).await.json()["collectionIds"], json!([collection]));
+        }
+        member.post("/api/ciphers/bulk-collections", body(&ids[2], &hidden)).await.assert_ok();
     }
 }

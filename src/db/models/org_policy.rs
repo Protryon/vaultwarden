@@ -10,6 +10,8 @@ use crate::db::Conn;
 
 use super::{TwoFactor, UserOrgType, UserOrganization};
 
+mod send_controls;
+
 //TODO: i think primary key can just be (org_id, atype)
 pub struct OrganizationPolicy {
     pub uuid: Uuid,
@@ -45,6 +47,8 @@ pub enum OrgPolicyType {
     BlockClaimedDomainAccountCreation = 19,
     OrganizationUserNotification = 20,
     SendControls = 21,
+    FillAssist = 22,
+    AutotypeGa = 23,
     Unknown = i32::MAX,
 }
 

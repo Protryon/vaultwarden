@@ -154,6 +154,17 @@ impl Device {
         Ok(())
     }
 
+    pub async fn delete(&self, conn: &Conn) -> Result<()> {
+        conn.execute(r"DELETE FROM devices WHERE uuid = $1 AND user_uuid = $2", &[&self.uuid, &self.user_uuid]).await.ise()?;
+        Ok(())
+    }
+
+    /// Forgets every "remember this device" of the user's two-step login.
+    pub async fn clear_twofactor_remember_by_user(conn: &Conn, user_uuid: Uuid) -> Result<()> {
+        conn.execute(r"UPDATE devices SET twofactor_remember = NULL WHERE user_uuid = $1", &[&user_uuid]).await.ise()?;
+        Ok(())
+    }
+
     pub async fn find_by_uuid_and_user(conn: &Conn, uuid: Uuid, user_uuid: Uuid) -> Result<Option<Self>> {
         Ok(conn.query_opt(r"SELECT * FROM devices WHERE uuid = $1 AND user_uuid = $2", &[&uuid, &user_uuid]).await.ise()?.map(Into::into))
     }

@@ -1,7 +1,7 @@
 mod admin;
 pub mod core;
 mod icons;
-mod identity;
+pub mod identity;
 mod notifications;
 mod web;
 

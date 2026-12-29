@@ -105,6 +105,11 @@ pub async fn disable_twofactor_for_user(user: &User, type_: TwoFactorType, devic
         log_user_event(EventType::UserDisabled2fa, user.uuid, device_type, Utc::now(), ip, conn).await?;
     }
 
+    remove_from_orgs_requiring_2fa(user, conn).await
+}
+
+/// Drops a user without any two-step login method from the organizations that require one.
+pub async fn remove_from_orgs_requiring_2fa(user: &User, conn: &Conn) -> Result<()> {
     let twofactor_disabled = TwoFactor::find_by_user_official(conn, user.uuid).await?.is_empty();
 
     if twofactor_disabled {

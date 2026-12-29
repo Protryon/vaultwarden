@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     CONFIG,
     api::{Result, UpdateType, ws_users},
-    auth::{ClientIp, Headers},
+    auth::{ClientIp, Headers, SendAccessHeaders},
     db::{Attachment, Conn, DB, OrgPolicyType, OrganizationPolicy, Send, SendType},
     util::AutoTxn,
 };
@@ -30,6 +30,8 @@ pub fn route(router: Router) -> Router {
         .post("/sends/file", post_send_file)
         .post("/sends/file/v2", post_send_file_v2)
         .post("/sends/:uuid/file/:file_id", post_send_file_v2_data)
+        .post("/sends/access", post_access_with_token)
+        .post("/sends/access/file/:file_id", post_access_file_with_token)
         .post("/sends/access/:access_id", post_access)
         .post("/sends/:uuid/access/file/:file_id", post_access_file)
         .get("/sends/:uuid/:file_id", download_send)
@@ -191,6 +193,7 @@ async fn post_send(headers: Headers, data: Json<SendData>) -> Result<Json<Value>
     }
 
     let mut send = create_send(data, headers.user.uuid)?;
+    OrganizationPolicy::check_send_controls(&conn, headers.user.uuid, &send).await?;
     send.save(&conn).await?;
     ws_users().send_send_update(UpdateType::SyncSendCreate, &send, &[send.user_uuid.unwrap()], headers.device.uuid, &conn).await?;
 
@@ -290,6 +293,7 @@ async fn post_send_file(conn: AutoTxn, headers: Headers, data: Multipart) -> Res
     };
 
     let mut send = create_send(model, headers.user.uuid)?;
+    OrganizationPolicy::check_send_controls(&conn, headers.user.uuid, &send).await?;
     if send.atype != SendType::File {
         err!("Send content is not a file");
     }
@@ -351,6 +355,7 @@ async fn post_send_file_v2(headers: Headers, data: Json<SendData>) -> Result<Jso
     }
 
     let mut send = create_send(data, headers.user.uuid)?;
+    OrganizationPolicy::check_send_controls(&conn, headers.user.uuid, &send).await?;
 
     let file_id = Uuid::new_v4();
 
@@ -407,116 +412,88 @@ pub struct SendAccessData {
     pub password: Option<String>,
 }
 
-async fn post_access(Path(access_id): Path<String>, ip: ClientIp, data: Json<SendAccessData>) -> Result<Json<Value>> {
-    let conn = DB.get().await.ise()?;
-
-    let uuid = Send::decode_access_id(&access_id)?;
-
-    let mut send = match Send::get(&conn, uuid).await? {
-        Some(s) => s,
-        None => err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound),
-    };
-
-    if let Some(max_access_count) = send.max_access_count
-        && send.access_count >= max_access_count
-    {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound);
+/// The Send for a visitor, as long as its limits still allow access.
+async fn get_accessible_send(uuid: Uuid, conn: &Conn) -> Result<Send> {
+    match Send::get(conn, uuid).await? {
+        Some(send) if send.is_accessible() => Ok(send),
+        _ => err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound),
     }
+}
 
-    if let Some(expiration) = send.expiration_date
-        && Utc::now() >= expiration
-    {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
-    }
-
-    if Utc::now() >= send.deletion_date {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
-    }
-
-    if send.disabled {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
-    }
-
+fn check_send_password(send: &Send, password: Option<&str>, ip: &ClientIp) -> Result<()> {
     if send.password_hash.is_some() {
-        match data.0.password {
-            Some(ref p) if send.check_password(p) => { /* Nothing to do here */ }
+        match password {
+            Some(p) if send.check_password(p) => { /* Nothing to do here */ }
             Some(_) => err!("Invalid password", format!("IP: {}.", ip.ip)),
             None => err_code!("Password not provided", format!("IP: {}.", ip.ip), StatusCode::Unauthorized),
         }
     }
+    Ok(())
+}
 
+async fn access_send(mut send: Send, conn: &Conn) -> Result<Json<Value>> {
     // Files are incremented during the download
     if send.atype == SendType::Text {
         send.access_count += 1;
     }
 
-    send.save(&conn).await?;
+    send.save(conn).await?;
 
-    ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], Uuid::default(), &conn).await?;
+    ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], Uuid::default(), conn).await?;
 
-    Ok(Json(send.to_json_access(&conn).await?))
+    Ok(Json(send.to_json_access(conn).await?))
 }
 
-async fn post_access_file(Path(path): Path<SendFilePath>, data: Json<SendAccessData>) -> Result<Json<Value>> {
-    let conn = DB.get().await.ise()?;
-
-    let mut send = match Send::get(&conn, path.uuid).await? {
-        Some(s) => s,
-        None => err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound),
-    };
-
-    if let Some(max_access_count) = send.max_access_count
-        && send.access_count >= max_access_count
-    {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
-    }
-
-    if let Some(expiration) = send.expiration_date
-        && Utc::now() >= expiration
-    {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
-    }
-
-    if Utc::now() >= send.deletion_date {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
-    }
-
-    if send.disabled {
-        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
-    }
-
-    if send.password_hash.is_some() {
-        match data.0.password {
-            Some(ref p) if send.check_password(p) => { /* Nothing to do here */ }
-            Some(_) => err!("Invalid password."),
-            None => err_code!("Password not provided", StatusCode::Unauthorized),
-        }
-    }
-
+async fn access_send_file(mut send: Send, file_id: Uuid, conn: &Conn) -> Result<Json<Value>> {
     send.access_count += 1;
 
-    send.save(&conn).await?;
+    send.save(conn).await?;
 
-    ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], Uuid::default(), &conn).await?;
+    ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], Uuid::default(), conn).await?;
 
-    let token_claims = crate::auth::generate_send_claims(path.uuid, path.file_id);
+    let token_claims = crate::auth::generate_send_claims(send.uuid, file_id);
     let token = crate::auth::encode_jwt(&token_claims);
     let mut url = CONFIG.settings.public.clone();
     url.path_segments_mut().unwrap().push("api");
     url.path_segments_mut().unwrap().push("sends");
-    url.path_segments_mut().unwrap().push(&path.uuid.to_string());
-    url.path_segments_mut().unwrap().push(&path.file_id.to_string());
+    url.path_segments_mut().unwrap().push(&send.uuid.to_string());
+    url.path_segments_mut().unwrap().push(&file_id.to_string());
     url.query_pairs_mut().append_pair("t", &token);
     Ok(Json(json!({
         "object": "send-fileDownload",
-        "id": path.file_id,
+        "id": file_id,
         "url": url,
     })))
+}
+
+async fn post_access(Path(access_id): Path<String>, ip: ClientIp, data: Json<SendAccessData>) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
+    let send = get_accessible_send(Send::decode_access_id(&access_id)?, &conn).await?;
+    check_send_password(&send, data.password.as_deref(), &ip)?;
+    access_send(send, &conn).await
+}
+
+/// Newer clients exchange the Send's password for a token first, see the `send_access` grant.
+async fn post_access_with_token(headers: SendAccessHeaders) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
+    access_send(get_accessible_send(headers.send_uuid, &conn).await?, &conn).await
 }
 
 #[derive(Deserialize)]
 struct DownloadSendQuery {
     t: String,
+}
+
+async fn post_access_file(Path(path): Path<SendFilePath>, ip: ClientIp, data: Json<SendAccessData>) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
+    let send = get_accessible_send(path.uuid, &conn).await?;
+    check_send_password(&send, data.password.as_deref(), &ip)?;
+    access_send_file(send, path.file_id, &conn).await
+}
+
+async fn post_access_file_with_token(Path(file_id): Path<Uuid>, headers: SendAccessHeaders) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
+    access_send_file(get_accessible_send(headers.send_uuid, &conn).await?, file_id, &conn).await
 }
 
 async fn download_send(Path(path): Path<SendFilePath>, Query(t): Query<DownloadSendQuery>) -> Result<Response> {
@@ -588,6 +565,7 @@ async fn put_send(Path(uuid): Path<Uuid>, headers: Headers, data: Json<SendData>
         send.set_password(Some(&password));
     }
 
+    OrganizationPolicy::check_send_controls(&conn, headers.user.uuid, &send).await?;
     send.save(&conn).await?;
     ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], headers.device.uuid, &conn).await?;
 
@@ -639,6 +617,7 @@ async fn put_remove_password(Path(uuid): Path<Uuid>, headers: Headers) -> Result
     };
 
     send.set_password(None);
+    OrganizationPolicy::check_send_controls(&conn, headers.user.uuid, &send).await?;
     send.save(&conn).await?;
     ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], headers.device.uuid, &conn).await?;
 
@@ -854,5 +833,173 @@ mod tests {
         let download = anon.get(rel).await;
         download.assert_ok();
         assert_eq!(download.body, contents, "downloaded bytes should match what was uploaded");
+    }
+
+    async fn send_token(client: &TestClient, access_id: &str, password: Option<&str>) -> crate::test_harness::TestResponse {
+        let mut form = vec![("grant_type", "send_access"), ("client_id", "send"), ("scope", "api.send.access"), ("send_id", access_id)];
+        if let Some(password) = password {
+            form.push(("password_hash_b64", password));
+        }
+        client.post_form("/identity/connect/token", &form).await
+    }
+
+    // The 2026.11 clients open a Send with a token from the identity server.
+    #[tokio::test]
+    async fn send_access_token_opens_the_send() {
+        let owner = TestClient::register_and_login().await;
+        let send = owner.create_text_send("2.tokensend|mac").await;
+        let (id, access_id) = (send["id"].as_str().unwrap(), send["accessId"].as_str().unwrap());
+        let mut anon = TestClient::new().await;
+
+        anon.post("/api/sends/access", json!(null)).await.assert_status(401);
+
+        let token = send_token(&anon, access_id, None).await;
+        token.assert_ok();
+        assert_eq!(token.json()["token_type"], "Bearer");
+        assert_eq!(token.json()["expires_in"], 120);
+        anon.token = Some(token.json()["access_token"].as_str().unwrap().to_string());
+
+        let access = anon.post("/api/sends/access", json!(null)).await;
+        access.assert_ok();
+        assert_eq!(access.json()["name"], "2.tokensend|mac");
+        assert_eq!(owner.get(&format!("/api/sends/{id}")).await.json()["accessCount"], 1);
+        // It is no login token.
+        anon.get("/api/sync").await.assert_status(401);
+
+        // A disabled Send can't be opened, not even with a token from before.
+        let mut update = send.clone();
+        update["disabled"] = json!(true);
+        owner.put(&format!("/api/sends/{id}"), update).await.assert_ok();
+        anon.post("/api/sends/access", json!(null)).await.assert_status(404);
+        let refused = send_token(&anon, access_id, None).await;
+        refused.assert_status(400);
+        assert_eq!(refused.json()["send_access_error_type"], "send_id_invalid");
+    }
+
+    #[tokio::test]
+    async fn send_access_token_checks_the_password() {
+        let owner = TestClient::register_and_login().await;
+        let mut body = owner.create_text_send("2.protected|mac").await;
+        body["password"] = json!("password-hash");
+        let send = owner.post("/api/sends", body).await;
+        send.assert_ok();
+        let access_id = send.json()["accessId"].as_str().unwrap().to_string();
+        let anon = TestClient::new().await;
+
+        for (id, password, error, error_type) in [
+            (access_id.as_str(), None, "invalid_request", "password_hash_b64_required"),
+            (access_id.as_str(), Some("wrong"), "invalid_grant", "password_hash_b64_invalid"),
+            ("AAAAAAAAAAAAAAAAAAAAAA", None, "invalid_grant", "send_id_invalid"),
+            ("not-an-id!", None, "invalid_grant", "send_id_invalid"),
+            ("", None, "invalid_request", "send_id_required"),
+        ] {
+            let resp = send_token(&anon, id, password).await;
+            resp.assert_status(400);
+            assert_eq!(resp.json()["error"], error, "{id} {password:?}: {}", resp.body);
+            assert_eq!(resp.json()["send_access_error_type"], error_type, "{id} {password:?}: {}", resp.body);
+        }
+        send_token(&anon, &access_id, Some("password-hash")).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn send_access_token_downloads_the_file() {
+        let owner = TestClient::register_and_login().await;
+        let create = owner
+            .post(
+                "/api/sends/file/v2",
+                json!({
+                    "type": 1, "key": "2.k|mac", "name": "2.f|mac", "file": { "fileName": "2.a.txt|mac" }, "fileLength": 5,
+                    "deletionDate": (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339(), "disabled": false,
+                }),
+            )
+            .await;
+        create.assert_ok();
+        let upload_path = create.json()["url"].as_str().unwrap().to_string();
+        owner.post_multipart(&format!("/api{upload_path}"), &[("data", Some("2.a.txt|mac"), b"hello")]).await.assert_ok();
+        let file_id = upload_path.rsplit('/').next().unwrap();
+
+        let mut anon = TestClient::new().await;
+        let token = send_token(&anon, create.json()["sendResponse"]["accessId"].as_str().unwrap(), None).await;
+        anon.token = Some(token.json()["access_token"].as_str().unwrap().to_string());
+        let file = anon.post(&format!("/api/sends/access/file/{file_id}"), json!(null)).await;
+        file.assert_ok();
+        let url = file.json()["url"].as_str().unwrap().to_string();
+        assert_eq!(anon.get(&url[url.find("/api/").unwrap()..]).await.body, "hello");
+
+        // The download token only downloads.
+        let download_token = url.split("t=").nth(1).unwrap().to_string();
+        anon.token = Some(download_token);
+        anon.post("/api/sends/access", json!(null)).await.assert_status(401);
+    }
+
+    #[tokio::test]
+    async fn send_controls_policy() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("SendControls").await["id"].as_str().unwrap().to_string();
+        owner.add_org_member(&org_id, &member).await;
+        let url = |atype: i32| format!("/api/organizations/{org_id}/policies/{atype}");
+        let set =
+            async |atype: i32, enabled: bool, data: serde_json::Value| owner.put(&url(atype), json!({ "policy": { "enabled": enabled, "data": data } })).await;
+        let send = |change: serde_json::Value| {
+            let mut send = json!({
+                "type": 0, "key": "2.key|mac", "name": "2.name|mac", "disabled": false, "hideEmail": false,
+                "deletionDate": chrono::Utc::now() + chrono::Duration::days(7), "text": { "text": "2.text|mac", "hidden": false },
+            });
+            send.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            send
+        };
+
+        // Turned off as a whole, and the older policy says so too.
+        set(21, true, json!({ "disableSend": true })).await.assert_ok();
+        member.post("/api/sends", send(json!({}))).await.assert_status(400);
+        owner.post("/api/sends", send(json!({}))).await.assert_ok();
+        assert_eq!(owner.get(&url(6)).await.json()["enabled"], true);
+
+        set(21, true, json!({ "disableHideEmail": true, "whoCanAccess": 1, "deletionHours": 24, "allowedSendTypes": [0] })).await.assert_ok();
+        assert_eq!(owner.get(&url(6)).await.json()["enabled"], false);
+        assert_eq!(owner.get(&url(7)).await.json()["data"]["disableHideEmail"], true);
+        let tomorrow = chrono::Utc::now() + chrono::Duration::hours(24);
+        let good = json!({ "password": "pw", "deletionDate": tomorrow });
+        let with = |key: &str, value: serde_json::Value| {
+            let mut changed = good.clone();
+            changed[key] = value;
+            send(changed)
+        };
+        for bad in [with("password", json!(null)), with("deletionDate", json!(tomorrow + chrono::Duration::days(1))), with("hideEmail", json!(true))] {
+            member.post("/api/sends", bad).await.assert_status(400);
+        }
+        let mut file = with("type", json!(1));
+        file["file"] = json!({ "fileName": "2.f|mac" });
+        file["fileLength"] = json!(3);
+        member.post("/api/sends/file/v2", file.clone()).await.assert_status(400);
+        owner.post("/api/sends/file/v2", file).await.assert_ok();
+        let created = member.post("/api/sends", send(good.clone())).await;
+        created.assert_ok();
+        let id = created.json()["id"].as_str().unwrap().to_string();
+        member.put(&format!("/api/sends/{id}/remove-password"), json!({})).await.assert_status(400);
+        member.put(&format!("/api/sends/{id}"), with("deletionDate", json!(tomorrow + chrono::Duration::days(1)))).await.assert_status(400);
+
+        // An older client can change its part, and leaves the rest alone.
+        set(7, false, json!(null)).await.assert_ok();
+        let controls = owner.get(&url(21)).await.json();
+        assert_eq!((&controls["enabled"], &controls["data"]["disableHideEmail"], &controls["data"]["whoCanAccess"]), (&json!(true), &json!(false), &json!(1)));
+
+        // It can't demand what we don't support, but can always be turned off.
+        set(21, true, json!({ "whoCanAccess": 2, "allowedDomains": "example.com" })).await.assert_status(400);
+        set(21, false, json!(null)).await.assert_ok();
+        member.post("/api/sends", send(json!({}))).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn older_send_policies_show_up_in_send_controls() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("SendLegacy").await["id"].as_str().unwrap().to_string();
+        let url = format!("/api/organizations/{org_id}/policies");
+        assert_eq!(owner.get(&format!("{url}/21")).await.json()["enabled"], false);
+        owner.put(&format!("{url}/6"), json!({ "enabled": true, "data": null })).await.assert_ok();
+        let policies = owner.get(&url).await.json();
+        let controls = policies["data"].as_array().unwrap().iter().find(|p| p["type"] == 21).unwrap();
+        assert_eq!((&controls["enabled"], &controls["data"]["disableSend"]), (&json!(true), &json!(true)));
     }
 }

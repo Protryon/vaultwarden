@@ -6,7 +6,7 @@ use std::{cmp::Ordering, str::FromStr};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::{CollectionUser, GroupUser, OrgPolicyType, TwoFactor, User};
+use super::{CollectionUser, GroupUser, KeyId, OrgPolicyType, TwoFactor, User};
 use crate::{CONFIG, db::Conn};
 
 #[derive(Debug)]
@@ -452,7 +452,14 @@ impl UserOrganization {
             "type": self.type_manager_as_custom(),
             "accessAll": self.access_all,
             "twoFactorEnabled": twofactor_enabled,
-            "resetPasswordEnrolled":self.reset_password_key.is_some(),
+            "resetPasswordEnrolled": self.reset_password_key.is_some(),
+            // The web vault warns about members that would have no way to log in without it.
+            "hasMasterPassword": !user.password_hash.is_empty(),
+            "avatarColor": user.avatar_color,
+            "ssoBound": false,
+            "usesKeyConnector": false,
+            "claimedByOrganization": false,
+            "accessSecretsManager": false,
 
             "object": "organizationUserUserDetails",
         }))
@@ -623,6 +630,50 @@ impl UserOrganization {
             .into_iter()
             .map(|x| x.into())
             .collect())
+    }
+
+    /// Members whose `reset_password_key` waits to be re-wrapped, with the id of their user key.
+    pub async fn find_pending_v2_upgrades(conn: &Conn, organization_uuid: Uuid, include_owners: bool) -> Result<Vec<(Self, KeyId)>> {
+        Ok(conn
+            .query(
+                r"
+        SELECT uo.*, u.key_id
+        FROM user_organizations uo
+        INNER JOIN users u ON u.uuid = uo.user_uuid
+        WHERE uo.organization_uuid = $1
+        AND uo.v2_upgrade_token IS NOT NULL AND uo.reset_password_key IS NOT NULL AND u.key_id IS NOT NULL
+        AND (uo.atype <> $2 OR $3)
+        ORDER BY uo.user_uuid
+        ",
+                &[&organization_uuid, &(UserOrgType::Owner as i32), &include_owners],
+            )
+            .await
+            .ise()?
+            .into_iter()
+            .map(|row| {
+                let key_id = KeyId(row.get("key_id"));
+                (row.into(), key_id)
+            })
+            .collect())
+    }
+
+    /// Replaces the recovery key of a member who upgraded to v2, or unenrolls them. Only applies while
+    /// the upgrade is pending and `user_key_id` is still the member's key. Returns whether it did.
+    pub async fn apply_v2_upgrade(&self, conn: &Conn, user_key_id: &KeyId, account_recovery_key: Option<String>) -> Result<bool> {
+        let rows = conn
+            .execute(
+                r"
+        UPDATE user_organizations SET reset_password_key = $3, v2_upgrade_token = NULL
+        WHERE user_uuid = $1 AND organization_uuid = $2
+        AND v2_upgrade_token IS NOT NULL AND reset_password_key IS NOT NULL
+        AND EXISTS (SELECT 1 FROM users u WHERE u.uuid = $1 AND u.key_id = $4)
+        ",
+                &[&self.user_uuid, &self.organization_uuid, &account_recovery_key, &user_key_id.0],
+            )
+            .await
+            .ise()?;
+        User::flag_revision_for(conn, self.user_uuid).await.ise()?;
+        Ok(rows > 0)
     }
 
     pub async fn count_confirmed_by_org_and_type(conn: &Conn, organization_uuid: Uuid, atype: UserOrgType) -> Result<i64> {

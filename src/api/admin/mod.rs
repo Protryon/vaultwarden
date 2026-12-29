@@ -423,7 +423,7 @@ async fn invite_user(_token: AdminToken, data: Json<InviteData>) -> Result<Json<
 
     async fn generate_invite(user: &User, conn: &Conn) -> Result<()> {
         if CONFIG.mail_enabled() {
-            mail::send_invite(&user.email, user.uuid, None, &CONFIG.settings.invitation_org_name, None).await?;
+            mail::send_invite(user, None, &CONFIG.settings.invitation_org_name, None).await?;
         } else {
             let invitation = Invitation::new(&user.email);
             invitation.save(conn).await?;
@@ -608,7 +608,7 @@ async fn resend_user_invite(Path(uuid): Path<Uuid>, _token: AdminToken) -> Resul
     }
 
     if CONFIG.mail_enabled() {
-        mail::send_invite(&user.email, user.uuid, None, &CONFIG.settings.invitation_org_name, None).await?;
+        mail::send_invite(&user, None, &CONFIG.settings.invitation_org_name, None).await?;
     }
     Ok(())
 }

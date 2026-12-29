@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     CONFIG,
     auth::{encode_jwt, generate_delete_claims, generate_emergency_access_invite_claims, generate_invite_claims, generate_verify_email_claims},
-    db::{Device, device_type_name},
+    db::{Device, User, device_type_name},
 };
 
 lazy_static::lazy_static! {
@@ -227,41 +227,66 @@ pub async fn send_single_org_removed_from_org(address: &str, org_name: &str) -> 
     send_email(address, &subject, body_html, body_text).await
 }
 
-pub async fn send_invite(address: &str, user_uuid: Uuid, org_id: Option<Uuid>, org_name: &str, invited_by_email: Option<String>) -> Result<()> {
-    let claims = generate_invite_claims(user_uuid, String::from(address), org_id, invited_by_email);
-    let invite_token = encode_jwt(&claims);
+/// The link in an invitation: `route` of the web vault with its query. The anchor has to come before
+/// the query, for the web vault's router to see it.
+fn invite_url(route: &str, params: &[(&str, &str)]) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
+    format!("{}/#/{route}/?{query}", &*PUBLIC_NO_TRAILING_SLASH)
+}
+
+/// `org_id` is None for an invitation to the server itself.
+pub async fn send_invite(user: &User, org_id: Option<Uuid>, org_name: &str, invited_by_email: Option<String>) -> Result<()> {
+    let claims = generate_invite_claims(user.uuid, user.email.clone(), org_id, invited_by_email);
 
     let (subject, body_html, body_text) = get_text(
         "email/send_org_invite",
         json!({
-            "url": &*PUBLIC_NO_TRAILING_SLASH,
+            "url": org_invite_url(user, org_id, org_name, &encode_jwt(&claims)),
             "img_src": &*SMTP_IMAGE_SRC,
-            "org_id": org_id.map(|x| x.to_string()).unwrap_or_else(|| "_".to_string()),
-            "email": percent_encode(address.as_bytes(), NON_ALPHANUMERIC).to_string(),
-            "org_name_encoded": percent_encode(org_name.as_bytes(), NON_ALPHANUMERIC).to_string(),
             "org_name": org_name,
-            "token": invite_token,
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    send_email(&user.email, &subject, body_html, body_text).await
+}
+
+fn org_invite_url(user: &User, org_id: Option<Uuid>, org_name: &str, token: &str) -> String {
+    let org_id = org_id.unwrap_or_default().to_string();
+    let mut params = vec![
+        ("email", user.email.as_str()),
+        ("organizationName", org_name),
+        ("organizationId", &org_id),
+        ("token", token),
+        // The web vault refuses the invitation when one of these two is missing.
+        ("initOrganization", "false"),
+        (
+            "orgUserHasExistingUser",
+            if user.private_key.is_some() {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+    ];
+    let user_id = user.uuid.to_string();
+    params.push(("organizationUserId", &user_id));
+    if CONFIG.sso.as_ref().is_some_and(|sso| sso.force_sso) {
+        params.push(("orgSsoIdentifier", &org_id));
+    }
+    invite_url("accept-organization", &params)
 }
 
 pub async fn send_emergency_access_invite(address: &str, uuid: Uuid, emer_id: Uuid, grantor_name: &str, grantor_email: &str) -> Result<()> {
     let claims =
         generate_emergency_access_invite_claims(uuid.to_string(), String::from(address), emer_id, String::from(grantor_name), String::from(grantor_email));
-
-    let invite_token = encode_jwt(&claims);
+    let params = [("id", &*emer_id.to_string()), ("name", grantor_name), ("email", address), ("token", &encode_jwt(&claims))];
 
     let (subject, body_html, body_text) = get_text(
         "email/send_emergency_access_invite",
         json!({
-            "url": &*PUBLIC_NO_TRAILING_SLASH,
+            "url": invite_url("accept-emergency", &params),
             "img_src": &*SMTP_IMAGE_SRC,
-            "emer_id": emer_id,
-            "email": percent_encode(address.as_bytes(), NON_ALPHANUMERIC).to_string(),
             "grantor_name": grantor_name,
-            "token": invite_token,
         }),
     )?;
 
@@ -480,7 +505,12 @@ pub async fn send_test(address: &str) -> Result<()> {
     send_email(address, &subject, body_html, body_text).await
 }
 
-pub async fn send_admin_reset_password(address: &str, user_name: &str, org_name: &str) -> Result<()> {
+pub async fn send_admin_reset_password(address: &str, user_name: &str, org_name: &str, reset_master_password: bool, reset_two_factor: bool) -> Result<()> {
+    let subject = match (reset_master_password, reset_two_factor) {
+        (true, true) => "Master Password Has Been Changed and Two-Step Login Has Been Turned Off",
+        (false, true) => "Two-Step Login Has Been Turned Off",
+        _ => "Master Password Has Been Changed",
+    };
     let (subject, body_html, body_text) = get_text(
         "email/admin_reset_password",
         json!({
@@ -488,6 +518,9 @@ pub async fn send_admin_reset_password(address: &str, user_name: &str, org_name:
             "img_src": &*SMTP_IMAGE_SRC,
             "user_name": user_name,
             "org_name": org_name,
+            "subject": subject,
+            "reset_master_password": reset_master_password,
+            "reset_two_factor": reset_two_factor,
         }),
     )?;
     send_email(address, &subject, body_html, body_text).await
@@ -579,5 +612,28 @@ mod tests {
     async fn incomplete_2fa_login_renders() {
         init_globals().await;
         send_incomplete_2fa_login("user@example.com", "127.0.0.1", Utc::now(), "firefox", 10).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invite_link_carries_everything_the_web_vault_needs() {
+        crate::test_harness::init_globals().await;
+        let user = User::new("a+b@test.example".to_string());
+        let org_id = Uuid::new_v4();
+        let link = org_invite_url(&user, Some(org_id), "R&D #1", "to.k-en");
+
+        let (page, query) = link.split_once('?').unwrap();
+        assert_eq!(page, format!("{}/#/accept-organization/", &*PUBLIC_NO_TRAILING_SLASH));
+        let params: std::collections::HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+        for (name, value) in [
+            ("email", "a+b@test.example"),
+            ("organizationName", "R&D #1"),
+            ("organizationId", &org_id.to_string()),
+            ("organizationUserId", &user.uuid.to_string()),
+            ("token", "to.k-en"),
+            ("initOrganization", "false"),
+            ("orgUserHasExistingUser", "false"),
+        ] {
+            assert_eq!(params.get(name).map(String::as_str), Some(value), "{name}");
+        }
     }
 }

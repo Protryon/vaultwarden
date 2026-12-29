@@ -26,7 +26,7 @@ use crate::db::{AuthRequest, Event, OrgPolicyType, OrganizationPolicy, SsoNonce,
 use crate::{
     // util::{CookieManager, CustomRedirect},
     CONFIG,
-    auth::{ClientHeaders, ClientIp, encode_jwt, generate_organization_api_key_login_claims, generate_ssotoken_claims},
+    auth::{ClientHeaders, ClientIp, encode_jwt, generate_organization_api_key_login_claims, generate_send_access_claims, generate_ssotoken_claims},
     db::{Conn, DB, Device, EventType, Organization, OrganizationApiKey, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserOrgStatus, UserOrganization},
     error::MapResult,
     events::log_user_event,
@@ -34,7 +34,7 @@ use crate::{
     util,
 };
 
-use super::core::accounts::{prelogin, register, register_send_verification_email};
+use super::core::accounts::{prelogin, register, register_send_verification_email, register_verification_email_clicked};
 
 //todo: make this not panicky
 
@@ -47,6 +47,7 @@ pub fn route() -> Router {
         .post("/accounts/register", register)
         .post("/accounts/register/finish", register)
         .post("/accounts/register/send-verification-email", register_send_verification_email)
+        .post("/accounts/register/verification-email-clicked", register_verification_email_clicked)
         .get("/account/prevalidate", prevalidate)
         .get("/connect/oidc-signin", oidc_signin)
         .get("/connect/authorize", authorize)
@@ -96,6 +97,10 @@ async fn login(client_header: ClientHeaders, data: Form<ConnectData>) -> Result<
             check_is_some(&data.device_type, "device_type cannot be blank")?;
             authorization_login(data, &mut user_uuid, &conn, &client_header.ip).await
         }
+        "send_access" => {
+            crate::ratelimit::check_limit_login(&client_header.ip.ip)?;
+            return send_access_token(data, &conn).await;
+        }
         t => err!("Invalid type", t),
     };
 
@@ -138,6 +143,43 @@ fn oauth_error(error: &str, description: &str) -> Error {
         "error_description": description,
         "message": description,
         "object": "error",
+    })))
+}
+
+/// The error clients read to decide what to ask the visitor of a Send for.
+// Upstream: SendAccessConstants.cs
+fn send_access_error(error: &str, error_type: &str) -> Error {
+    Error::bad_request(Json(json!({
+        "error": error,
+        "error_description": error_type,
+        "send_access_error_type": error_type,
+    })))
+}
+
+/// Exchanges a Send's access id, and its password if it has one, for a short-lived token that opens
+/// it at `/sends/access`.
+async fn send_access_token(data: ConnectData, conn: &Conn) -> Result<Json<Value>> {
+    let Some(access_id) = data.send_id.filter(|id| !id.is_empty()) else {
+        return Err(send_access_error("invalid_request", "send_id_required"));
+    };
+    let invalid_id = || send_access_error("invalid_grant", "send_id_invalid");
+
+    let send_uuid = crate::db::Send::decode_access_id(&access_id).map_err(|_| invalid_id())?;
+    let send = crate::db::Send::get(conn, send_uuid).await?.filter(crate::db::Send::is_accessible).ok_or_else(invalid_id)?;
+    if send.password_hash.is_some() {
+        match data.password_hash_b64 {
+            Some(password) if send.check_password(&password) => {}
+            Some(_) => return Err(send_access_error("invalid_grant", "password_hash_b64_invalid")),
+            None => return Err(send_access_error("invalid_request", "password_hash_b64_required")),
+        }
+    }
+
+    let claims = generate_send_access_claims(send.uuid);
+    Ok(Json(json!({
+        "access_token": encode_jwt(&claims),
+        "expires_in": claims.exp - claims.nbf,
+        "token_type": "Bearer",
+        "scope": "api.send.access",
     })))
 }
 
@@ -341,11 +383,7 @@ fn extend_object(base: &mut Value, extra: Value) {
     }
 }
 
-/// The user-derived half of a successful `/connect/token` response: key material, KDF
-/// params, master-password policy, account keys and `UserDecryptionOptions`. Shared by the
-/// password, SSO, and API-key grants so their responses can't drift (Bitwarden emits the
-/// same custom response for every grant).
-async fn user_auth_response_fields(user: &User, conn: &Conn) -> Result<Value> {
+pub async fn master_password_policy(user: &User, conn: &Conn) -> Result<Value> {
     // Fetch all valid Master Password Policies and merge them into one with all true's and largest numbers as one policy
     let master_password_policies: Vec<MasterPasswordPolicy> =
         OrganizationPolicy::find_accepted_and_confirmed_by_user_and_active_policy(conn, user.uuid, OrgPolicyType::MasterPassword)
@@ -354,7 +392,7 @@ async fn user_auth_response_fields(user: &User, conn: &Conn) -> Result<Value> {
             .filter_map(|p| serde_json::from_value(p.data).ok())
             .collect();
 
-    let master_password_policy = if !master_password_policies.is_empty() {
+    Ok(if !master_password_policies.is_empty() {
         let mut mpp_json = json!(master_password_policies.into_iter().reduce(|acc, policy| {
             MasterPasswordPolicy {
                 min_complexity: acc.min_complexity.max(policy.min_complexity),
@@ -370,8 +408,15 @@ async fn user_auth_response_fields(user: &User, conn: &Conn) -> Result<Value> {
         mpp_json
     } else {
         json!({"object": "masterPasswordPolicy"})
-    };
+    })
+}
 
+/// The user-derived half of a successful `/connect/token` response: key material, KDF
+/// params, master-password policy, account keys and `UserDecryptionOptions`. Shared by the
+/// password, SSO, and API-key grants so their responses can't drift (Bitwarden emits the
+/// same custom response for every grant).
+async fn user_auth_response_fields(user: &User, conn: &Conn) -> Result<Value> {
+    let master_password_policy = master_password_policy(user, conn).await?;
     let has_master_password = !user.password_hash.is_empty();
     let master_password_unlock = if has_master_password {
         json!({
@@ -863,6 +908,10 @@ struct ConnectData {
     two_factor_remember: Option<i32>,
     // Needed for authorization code
     code: Option<String>,
+
+    // Needed for grant_type = "send_access"
+    send_id: Option<String>,
+    password_hash_b64: Option<String>,
 
     // Needed for login with device / passwordless login. When present, the `password` field
     // carries the auth-request access code instead of the master-password hash.

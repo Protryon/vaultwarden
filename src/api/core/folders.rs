@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     api::{UpdateType, ws_users},
     auth::Headers,
-    db::{DB, Folder},
+    db::{Conn, DB, Folder},
 };
 
 pub async fn get_folders(headers: Headers) -> Result<Json<Value>> {
@@ -81,6 +81,32 @@ pub async fn delete_folder(Path(uuid): Path<Uuid>, headers: Headers) -> Result<(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct FolderIdsData {
+    ids: Vec<Uuid>,
+}
+
+async fn delete_folders(folders: Vec<Folder>, headers: &Headers, conn: &Conn) -> Result<()> {
+    for folder in folders {
+        folder.delete(conn).await?;
+        ws_users().send_folder_update(UpdateType::SyncFolderDelete, &folder, headers.device.uuid, conn).await?;
+    }
+    Ok(())
+}
+
+pub async fn delete_folder_selected(headers: Headers, data: Json<FolderIdsData>) -> Result<()> {
+    let conn = DB.get().await.ise()?;
+    let mut folders = Folder::find_by_user(&conn, headers.user.uuid).await?;
+    folders.retain(|folder| data.ids.contains(&folder.uuid));
+    delete_folders(folders, &headers, &conn).await
+}
+
+pub async fn delete_all_folders(headers: Headers) -> Result<()> {
+    let conn = DB.get().await.ise()?;
+    let folders = Folder::find_by_user(&conn, headers.user.uuid).await?;
+    delete_folders(folders, &headers, &conn).await
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -151,5 +177,22 @@ mod tests {
     async fn folder_endpoints_require_auth() {
         let client = TestClient::new().await;
         client.get("/api/folders").await.assert_status(401);
+    }
+
+    #[tokio::test]
+    async fn bulk_and_all_delete_only_touch_own_folders() {
+        let client = TestClient::register_and_login().await;
+        let other = TestClient::register_and_login().await;
+        let ids = [client.create_folder("2.a|m").await, client.create_folder("2.b|m").await, client.create_folder("2.c|m").await];
+        let foreign = other.create_folder("2.x|m").await;
+
+        client.delete_json("/api/folders", json!({ "ids": [ids[0], ids[1], foreign] })).await.assert_ok();
+        let left = client.get("/api/folders").await.json();
+        assert_eq!(left["data"].as_array().unwrap().len(), 1);
+        assert_eq!(left["data"][0]["id"], json!(ids[2]));
+
+        client.delete("/api/folders/all").await.assert_ok();
+        assert_eq!(client.get("/api/folders").await.json()["data"], json!([]));
+        assert_eq!(other.get("/api/folders").await.json()["data"].as_array().unwrap().len(), 1);
     }
 }

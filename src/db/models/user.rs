@@ -100,7 +100,7 @@ impl AccountKeysV2 {
 /// Id of a user key: 32 lowercase hex characters. Ids are compared as strings, so any other
 /// spelling is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct KeyId(String);
+pub struct KeyId(pub(super) String);
 
 impl<'de> Deserialize<'de> for KeyId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

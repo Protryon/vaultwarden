@@ -95,7 +95,7 @@ pub async fn ldap_import(conn: AutoTxn, token: PublicToken, data: Json<OrgImport
                     None => err!("Error looking up organization"),
                 };
 
-                mail::send_invite(&user_data.email, user.uuid, Some(org_id), &org_name, Some(org_email)).await?;
+                mail::send_invite(&user, Some(org_id), &org_name, Some(org_email)).await?;
             }
         }
     }

@@ -1,11 +1,10 @@
-# web-vault v2026.6.2 (at parity with upstream dani-garcia/vaultwarden).
+# web-vault v2026.11.5 (the same as upstream dani-garcia/vaultwarden).
 # To resolve/refresh this digest:
-#   docker pull docker.io/vaultwarden/web-vault:v2026.6.2
-#   docker image inspect --format "{{.RepoDigests}}" docker.io/vaultwarden/web-vault:v2026.6.2
-# NOTE: this client is newer than the API surface this fork fully implements. In particular
-# the 2FA userVerificationToken setup flow (UPSTREAM.md T5/T6) and Duo Universal Prompt
-# (T1/T2) are not yet ported, so verify 2FA enable/disable in the bundled UI before shipping.
-FROM docker.io/vaultwarden/web-vault@sha256:f004f72a5d357b87483839500a517da3d1b4ea0a57b9731989d298cccea7d02a as vault
+#   docker pull docker.io/vaultwarden/web-vault:v2026.11.5
+#   docker image inspect --format "{{.RepoDigests}}" docker.io/vaultwarden/web-vault:v2026.11.5
+# src/static/templates/scss/vaultwarden.scss.hbs hides what this server doesn't support, and has to
+# match the version here.
+FROM docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7 as vault
 
 FROM lukemathwalker/cargo-chef:0.1.73-rust-1.91.1-slim-bookworm AS planner
 WORKDIR /plan

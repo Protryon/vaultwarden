@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     CONFIG,
     api::{PasswordData, UpdateType, ws_anonymous_subscriptions, ws_users},
-    auth::{ClientHeaders, Headers, decode_delete, decode_invite, decode_verify_email},
+    auth::{ClientHeaders, Headers, decode_delete, decode_invite, decode_register_verify, decode_verify_email},
     crypto,
     db::{AuthRequest, Cipher, DB, Device, EmergencyAccess, EventType, Folder, Invitation, KeyId, User, UserKdfType, UserOrgStatus, UserOrganization},
     events::log_user_event,
@@ -35,6 +35,8 @@ pub fn route(router: Router) -> Router {
         .get("/accounts/keys", get_keys)
         .post("/accounts/keys", post_keys)
         .post("/accounts/password", post_password)
+        .put("/accounts/update-temp-password", put_update_temp_password)
+        .post("/accounts/verify-password", verify_password)
         .post("/accounts/kdf", post_kdf)
         .post("/accounts/key", post_rotatekey)
         .post("/accounts/security-stamp", post_sstamp)
@@ -55,6 +57,9 @@ pub fn route(router: Router) -> Router {
         .post("/accounts/rotate-api-key", rotate_api_key)
         .get("/tasks", get_tasks)
         .get("/devices", get_devices)
+        .get("/devices/identifier/:uuid", get_device)
+        .delete("/devices/:uuid", deactivate_device)
+        .post("/devices/:uuid/deactivate", deactivate_device)
         .post("/auth-requests", post_auth_request)
         .get("/auth-requests", get_auth_requests_pending)
         .get("/auth-requests/pending", get_auth_requests_pending)
@@ -205,6 +210,42 @@ async fn get_auth_requests_pending(headers: Headers) -> Result<Json<Value>> {
     })))
 }
 
+fn device_json(device: &Device, pending_request: Option<&AuthRequest>) -> Value {
+    json!({
+        "id": device.uuid,
+        "name": device.name,
+        "type": device.atype,
+        "identifier": device.uuid,
+        "creationDate": crate::util::format_date(&device.created_at),
+        "lastActivityDate": crate::util::format_date(&device.updated_at),
+        // Trusted device encryption is not supported
+        "isTrusted": false,
+        "encryptedPublicKey": null,
+        "encryptedUserKey": null,
+        "devicePendingAuthRequest": pending_request.map(|r| json!({ "id": r.uuid, "creationDate": crate::util::format_date(&r.creation_date) })),
+        "object": "device",
+    })
+}
+
+async fn get_device(Path(uuid): Path<Uuid>, headers: Headers) -> Result<Json<Value>> {
+    let conn = DB.get().await.ise()?;
+    let device = Device::find_by_uuid_and_user(&conn, uuid, headers.user.uuid).await?.ok_or(Error::NotFound)?;
+    Ok(Json(device_json(&device, None)))
+}
+
+/// Ends the session of one of the user's devices: its tokens stop working with the row gone.
+async fn deactivate_device(Path(uuid): Path<Uuid>, headers: Headers) -> Result<()> {
+    let conn = DB.get().await.ise()?;
+    let device = Device::find_by_uuid_and_user(&conn, uuid, headers.user.uuid).await?.ok_or(Error::NotFound)?;
+    device.delete(&conn).await?;
+    if let Some(push_uuid) = device.push_uuid
+        && let Err(e) = unregister_push_device(push_uuid).await
+    {
+        error!("failed to unregister a deactivated device from push: {e}");
+    }
+    Ok(())
+}
+
 async fn get_devices(headers: Headers) -> Result<Json<Value>> {
     let conn = DB.get().await.ise()?;
     let mut pending = AuthRequest::find_by_user(&conn, headers.user.uuid).await?;
@@ -215,20 +256,7 @@ async fn get_devices(headers: Headers) -> Result<Json<Value>> {
         .iter()
         .map(|device| {
             let request = pending.iter().filter(|r| r.request_device_identifier == device.uuid).max_by_key(|r| r.creation_date);
-            json!({
-                "id": device.uuid,
-                "name": device.name,
-                "type": device.atype,
-                "identifier": device.uuid,
-                "creationDate": crate::util::format_date(&device.created_at),
-                "lastActivityDate": crate::util::format_date(&device.updated_at),
-                // Trusted device encryption is not supported
-                "isTrusted": false,
-                "encryptedPublicKey": null,
-                "encryptedUserKey": null,
-                "devicePendingAuthRequest": request.map(|r| json!({ "id": r.uuid, "creationDate": crate::util::format_date(&r.creation_date) })),
-                "object": "device",
-            })
+            device_json(device, request)
         })
         .collect();
 
@@ -562,6 +590,25 @@ pub struct RegisterVerificationData {
     name: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterVerificationClickedData {
+    email: String,
+    email_verification_token: String,
+}
+
+/// The web vault checks the link of the verification email before it asks for a master password.
+pub async fn register_verification_email_clicked(data: Json<RegisterVerificationClickedData>) -> Result<()> {
+    let valid = decode_register_verify(&data.email_verification_token).is_ok_and(|claims| claims.sub.eq_ignore_ascii_case(&data.email));
+    let conn = DB.get().await.ise()?;
+    // An invited user already has a row, without a password.
+    let registered = User::find_by_email(&conn, &data.email).await?.is_some_and(|user| !user.password_hash.is_empty() || user.private_key.is_some());
+    if !valid || registered {
+        err!("Expired link. Please restart registration or try logging in. You may already have an account")
+    }
+    Ok(())
+}
+
 // First step of the two-step registration flow: mint an email-verification token. When mail
 // is enabled and signups require verification, the token is emailed and we return 204;
 // otherwise (the common self-host case) we hand the token straight back so the client can
@@ -793,21 +840,37 @@ pub struct ChangePassData {
 /// ones. Some clients send both, and then the nested form counts.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct NewCredentialsData {
+pub(super) struct NewCredentialsData {
     new_master_password_hash: Option<String>,
     key: Option<String>,
     authentication_data: Option<MasterPasswordAuthentication>,
     unlock_data: Option<MasterPasswordUnlock>,
 }
 
-struct NewCredentials {
-    master_password_hash: String,
-    key: String,
+pub(super) struct NewCredentials {
+    pub(super) master_password_hash: String,
+    pub(super) key: String,
     /// Only the nested form has one.
     kdf: Option<KdfData>,
 }
 
 impl NewCredentialsData {
+    /// [`Self::validate`] for requests that can't change the KDF settings: storing a hash made with
+    /// other settings than the ones we advertise would lock the user out.
+    pub(super) fn validate_keeping_kdf(self, user: &User) -> Result<NewCredentials> {
+        let new = self.validate(user)?;
+        let current_kdf = KdfData {
+            kdf: user.client_kdf_type,
+            kdf_iterations: user.client_kdf_iter,
+            kdf_memory: user.client_kdf_memory,
+            kdf_parallelism: user.client_kdf_parallelism,
+        };
+        if new.kdf.as_ref().is_some_and(|kdf| *kdf != current_kdf) {
+            err!("Changing the KDF settings is not possible when changing the password")
+        }
+        Ok(new)
+    }
+
     fn validate(self, user: &User) -> Result<NewCredentials> {
         match self {
             Self {
@@ -845,6 +908,44 @@ impl NewCredentialsData {
     }
 }
 
+/// Lets a client check a master password, and learn the policies it has to follow.
+async fn verify_password(headers: Headers, data: Json<PasswordData>) -> Result<Json<Value>> {
+    headers.user.check_valid_password_data(&data.0)?;
+    let conn = DB.get().await.ise()?;
+    Ok(Json(crate::api::identity::master_password_policy(&headers.user, &conn).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTempPasswordData {
+    master_password_hint: Option<String>,
+    #[serde(flatten)]
+    new_credentials: NewCredentialsData,
+}
+
+/// Replaces the password an organization admin chose in an account recovery. The user has only just
+/// logged in with it, so the current password isn't asked for again.
+async fn put_update_temp_password(headers: Headers, data: Json<UpdateTempPasswordData>) -> Result<()> {
+    let data = data.0;
+    let mut user = headers.user;
+
+    if !user.force_password_reset {
+        err!("User does not have a temporary password to update.")
+    }
+    let new = data.new_credentials.validate_keeping_kdf(&user)?;
+    user.password_hint = clean_password_hint(&data.master_password_hint);
+    enforce_password_hint_setting(&user.password_hint)?;
+    user.force_password_reset = false;
+
+    let mut conn = DB.get().await.ise()?;
+    user.set_password(&new.master_password_hash, Some(new.key), true, None, &conn).await?;
+    user.save(&conn).await?;
+    log_user_event(EventType::UserUpdatedTempPassword, user.uuid, headers.device.atype, Utc::now(), headers.ip, &mut conn).await?;
+
+    ws_users().send_logout(&user, &conn, None).await?;
+    Ok(())
+}
+
 pub async fn post_password(headers: Headers, data: Json<ChangePassData>) -> Result<()> {
     let data: ChangePassData = data.0;
     let mut user = headers.user;
@@ -853,17 +954,7 @@ pub async fn post_password(headers: Headers, data: Json<ChangePassData>) -> Resu
         err!("Invalid password")
     }
 
-    let new = data.new_credentials.validate(&user)?;
-    let current_kdf = KdfData {
-        kdf: user.client_kdf_type,
-        kdf_iterations: user.client_kdf_iter,
-        kdf_memory: user.client_kdf_memory,
-        kdf_parallelism: user.client_kdf_parallelism,
-    };
-    // Storing a hash made with other settings than the ones we advertise would lock the user out.
-    if new.kdf.is_some_and(|kdf| kdf != current_kdf) {
-        err!("Changing the KDF settings is not possible when changing the password")
-    }
+    let new = data.new_credentials.validate_keeping_kdf(&user)?;
 
     user.password_hint = clean_password_hint(&data.master_password_hint);
     enforce_password_hint_setting(&user.password_hint)?;
@@ -2190,5 +2281,82 @@ mod tests {
         assert_eq!(devices["data"][0]["identifier"], client.device_id);
         assert_eq!(devices["data"][0]["type"], 14);
         assert!(devices["data"][0]["devicePendingAuthRequest"].is_null());
+    }
+
+    #[tokio::test]
+    async fn device_lookup_and_deactivation() {
+        let mut client = TestClient::register_and_login().await;
+        let old_device = client.device_id.clone();
+        let old_token = client.token.clone();
+        client.device_id = uuid::Uuid::new_v4().to_string();
+        client.login().await;
+
+        let device = client.get(&format!("/api/devices/identifier/{old_device}")).await;
+        device.assert_ok();
+        assert_eq!(device.json()["identifier"], json!(old_device));
+
+        let stranger = TestClient::register_and_login().await;
+        stranger.get(&format!("/api/devices/identifier/{old_device}")).await.assert_status(404);
+        stranger.post(&format!("/api/devices/{old_device}/deactivate"), json!(null)).await.assert_status(404);
+
+        client.post(&format!("/api/devices/{old_device}/deactivate"), json!(null)).await.assert_ok();
+        client.get("/api/sync").await.assert_ok();
+        client.token = old_token;
+        client.get("/api/sync").await.assert_status(401);
+    }
+
+    #[tokio::test]
+    async fn verify_password_returns_the_policy() {
+        let client = TestClient::register_and_login().await;
+        let bad = client.post("/api/accounts/verify-password", json!({ "masterPasswordHash": "nope" })).await;
+        bad.assert_status(400);
+        let good = client.post("/api/accounts/verify-password", json!({ "masterPasswordHash": client.master_password_hash })).await;
+        good.assert_ok();
+        assert_eq!(good.json()["object"], "masterPasswordPolicy");
+    }
+
+    #[tokio::test]
+    async fn temporary_password_is_replaced_once() {
+        let mut client = TestClient::register_and_login().await;
+        let nested = |hash: &str, iterations: i32| {
+            let kdf = json!({ "kdfType": 0, "iterations": iterations });
+            json!({
+                "authenticationData": { "kdf": kdf, "salt": client.email.to_lowercase(), "masterPasswordAuthenticationHash": hash },
+                "unlockData": { "kdf": kdf, "salt": client.email.to_lowercase(), "masterKeyWrappedUserKey": "2.newkey|mac" },
+                "masterPasswordHint": null,
+            })
+        };
+        let (update, other_kdf) = (nested("chosen-by-the-user", 600_000), nested("chosen-by-the-user", 700_000));
+
+        // Without an account recovery, this would be a password change that skips the current password.
+        client.put("/api/accounts/update-temp-password", update.clone()).await.assert_status(400);
+
+        let conn = crate::db::DB.get().await.unwrap();
+        conn.execute("UPDATE users SET force_password_reset = true WHERE uuid = $1", &[&client.user_id.unwrap()]).await.unwrap();
+        client.put("/api/accounts/update-temp-password", other_kdf).await.assert_status(400);
+        client.put("/api/accounts/update-temp-password", update).await.assert_ok();
+
+        client.get("/api/sync").await.assert_status(401);
+        client.master_password_hash = "chosen-by-the-user".to_string();
+        client.login().await;
+        let profile = client.get("/api/accounts/profile").await.json();
+        assert_eq!(profile["forcePasswordReset"], false);
+        assert_eq!(profile["key"], "2.newkey|mac");
+    }
+
+    #[tokio::test]
+    async fn clicked_verification_link_is_checked() {
+        let anon = TestClient::new().await;
+        let start = json!({ "email": anon.email, "name": "New" });
+        let token = anon.post("/identity/accounts/register/send-verification-email", start).await;
+        token.assert_ok();
+        let clicked = "/identity/accounts/register/verification-email-clicked";
+        anon.post(clicked, json!({ "email": anon.email, "emailVerificationToken": token.json() })).await.assert_ok();
+        anon.post(clicked, json!({ "email": "other@test.example", "emailVerificationToken": token.json() })).await.assert_status(400);
+        anon.post(clicked, json!({ "email": anon.email, "emailVerificationToken": "junk" })).await.assert_status(400);
+
+        let mut registered = anon;
+        registered.register().await;
+        registered.post(clicked, json!({ "email": registered.email, "emailVerificationToken": token.json() })).await.assert_status(400);
     }
 }

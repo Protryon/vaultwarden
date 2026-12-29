@@ -122,6 +122,15 @@ impl Send {
         }
     }
 
+    /// Whether the owner's limits still let visitors open it.
+    pub fn is_accessible(&self) -> bool {
+        let now = Utc::now();
+        !self.disabled
+            && self.max_access_count.is_none_or(|max| self.access_count < max)
+            && self.expiration_date.is_none_or(|expiration| now < expiration)
+            && now < self.deletion_date
+    }
+
     pub fn check_password(&self, password: &str) -> bool {
         match (&self.password_hash, &self.password_salt, self.password_iter) {
             (Some(hash), Some(salt), Some(iter)) => crate::crypto::verify_password_hash(password.as_bytes(), salt, hash, iter as u32),

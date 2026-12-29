@@ -69,7 +69,7 @@ pub enum EventType {
     UserFailedLogIn = 1005,
     UserFailedLogIn2fa = 1006,
     UserClientExportedVault = 1007,
-    // UserUpdatedTempPassword = 1008, // Not supported
+    UserUpdatedTempPassword = 1008,
     // UserMigratedKeyToKeyConnector = 1009, // Not supported
     UserRequestedDeviceApproval = 1010,
 
@@ -136,6 +136,8 @@ pub enum EventType {
     OrganizationUserRejectedAuthRequest = 1514,
     OrganizationUserDeleted = 1515,
     OrganizationUserLeft = 1516,
+    OrganizationUserSelfRevoked = 1518,
+    OrganizationUserAdminResetTwoFactor = 1519,
 
     // Organization
     OrganizationUpdated = 1600,

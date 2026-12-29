@@ -47,6 +47,10 @@ pub fn route() -> Router {
         .put("/folders/:uuid", folders::put_folder)
         .delete("/folders/:uuid", folders::delete_folder)
         .post("/folders/:uuid/delete", folders::delete_folder)
+        .delete("/folders", folders::delete_folder_selected)
+        .delete("/folders/all", folders::delete_all_folders)
+        .get("/webauthn", empty_list)
+        .get("/notifications", empty_list)
         .get("/devices/knowndevice/:email/:uuid", accounts::get_known_device_from_path)
         .get("/devices/knowndevice", accounts::get_known_device)
         .post("/devices/identifier/:uuid/token", accounts::put_device_token)
@@ -176,7 +180,18 @@ async fn now() -> Json<String> {
     Json(crate::util::format_date(&chrono::Utc::now()))
 }
 
-const VW_VERSION: &str = "2025.12.0";
+/// Answers for lists of things we don't have, which clients load without checking whether the
+/// server supports them: login passkeys and the notification center.
+async fn empty_list(_headers: Headers) -> Json<Value> {
+    Json(json!({
+        "data": [],
+        "object": "list",
+        "continuationToken": null,
+    }))
+}
+
+// The Bitwarden server version we claim to be. Clients turn features on and off by it.
+const VW_VERSION: &str = "2026.6.0";
 
 async fn version() -> Json<&'static str> {
     Json(VW_VERSION)
@@ -198,7 +213,19 @@ async fn config() -> Json<Value> {
           "identity": format!("{domain}/identity"),
           "notifications": format!("{domain}/notifications"),
           "sso": "", // TODO?
+          "cloudRegion": null,
+          "fillAssistRules": null,
         },
+        "settings": {
+          "disableUserRegistration": CONFIG.is_signup_disabled(),
+        },
+        // 0 = our own websocket and the push relay, 1 = web push
+        "push": {
+          "pushTechnology": 0,
+          "vapidPublicKey": null,
+        },
+        // Only for servers behind a proxy that wants its own cookie
+        "communication": null,
         "featureStates": feature_states,
         "object": "config",
     }))
@@ -256,5 +283,15 @@ mod tests {
         let unknown = client.get(&format!("/api/devices/knowndevice/{}/{random}", client.email)).await;
         unknown.assert_ok();
         assert_eq!(unknown.json(), false, "random device should be unknown: {}", unknown.body);
+    }
+
+    #[tokio::test]
+    async fn unsupported_lists_are_empty() {
+        let client = TestClient::register_and_login().await;
+        for path in ["/api/webauthn", "/api/notifications"] {
+            let resp = client.get(path).await;
+            resp.assert_ok();
+            assert_eq!(resp.json()["data"], serde_json::json!([]), "{path}");
+        }
     }
 }

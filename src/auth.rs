@@ -344,6 +344,34 @@ pub fn generate_send_claims(send_id: Uuid, file_id: Uuid) -> BasicJwtClaims {
     }
 }
 
+/// Opens the Send itself. The subject has no file id, so it can't pass for a download token.
+pub fn generate_send_access_claims(send_id: Uuid) -> BasicJwtClaims {
+    let time_now = Utc::now();
+    BasicJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: (time_now + Duration::minutes(2)).timestamp(),
+        iss: JWT_SEND_ISSUER.to_string(),
+        sub: send_id.to_string(),
+    }
+}
+
+/// The Send a visitor was granted access to by the `send_access` grant.
+pub struct SendAccessHeaders {
+    pub send_uuid: Uuid,
+}
+
+#[async_trait::async_trait]
+impl<'a> FromRequestParts<'a> for SendAccessHeaders {
+    async fn from_request_parts(req: RequestPartsRef<'a>) -> Result<Self> {
+        let token = req.headers.get("authorization").and_then(|x| x.strip_prefix("Bearer ")).ok_or(Error::unauthorized("missing authorization header"))?;
+        let claims = decode_send(token).map_err(|_| Error::unauthorized("invalid token"))?;
+        let send_uuid = claims.sub.parse().map_err(|_| Error::unauthorized("invalid token"))?;
+        Ok(Self {
+            send_uuid,
+        })
+    }
+}
+
 /// Short-lived token minted by the 2FA setup GET endpoints (`get-authenticator`, `get-duo`, …)
 /// once the user proves knowledge of their master password, and replayed on the matching
 /// enable/disable request. Mirrors Bitwarden's `userVerificationToken`, which the modern
