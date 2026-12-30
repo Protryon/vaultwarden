@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # New advisories show up without a push
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The same version as in the Dockerfile
+  RUST_VERSION: 1.100.1
+  CARGO_TERM_COLOR: always
+  # Takes a lot of space and time, and nobody debugs here
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  test:
+    name: Tests and lints
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install $RUST_VERSION --profile minimal --component clippy,rustfmt && rustup default $RUST_VERSION
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: docker compose -f testing/docker-compose.yml up -d --wait
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  cockroach:
+    name: Tests on CockroachDB
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install $RUST_VERSION --profile minimal && rustup default $RUST_VERSION
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Start CockroachDB
+        run: |
+          docker run -d --name crdb -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v23.1.28 start-single-node --insecure
+          for i in $(seq 30); do
+            docker exec crdb ./cockroach sql --insecure -e "CREATE USER IF NOT EXISTS vaultwarden; GRANT admin TO vaultwarden" && exit 0
+            sleep 1
+          done
+          exit 1
+      # In sequence, see testing/README.md
+      - run: cargo test --locked -- --test-threads=1
+        env:
+          VW_TEST_DB_PORT: 26257
+
+  browser:
+    name: Web vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install $RUST_VERSION --profile minimal && rustup default $RUST_VERSION
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: docker compose -f testing/docker-compose.yml up -d --wait
+      - run: cargo build --locked
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: testing/browser
+      - run: npm test
+        working-directory: testing/browser
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: browser-tests
+          retention-days: 7
+          path: |
+            testing/browser/output/*.log
+            testing/browser/output/*.png
+            testing/browser/output/server-*/server.log
+
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-audit
+      - run: cargo audit

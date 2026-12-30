@@ -95,6 +95,13 @@ identifier. Some wire-format behavior is still only verifiable against real Bitw
 but new work should add harness tests where it can. Full walkthrough and examples:
 [`testing/README.md`](testing/README.md).
 
+**Browser tests:** [`testing/browser/`](testing/browser/README.md) drives the real web vault with Playwright
+(`cargo build && cd testing/browser && npm test [flow]`). Run them after changing anything the web vault
+calls, and before a release: the harness can't tell when a client rejects a response.
+
+CI (`.github/workflows/ci.yml`) runs the harness on Postgres and CockroachDB, the browser tests, clippy with
+warnings as errors, rustfmt and `cargo audit`. Its Rust version has to match the `Dockerfile`.
+
 ### Docker / release
 
 `./publish.sh <tag>` builds and pushes `protryon/vaultwarden:<tag>` using the multi-stage

@@ -1,0 +1,17 @@
+{
+  "name": "vaultwarden-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs",
+    "format": "prettier --write ."
+  },
+  "devDependencies": {
+    "playwright": "1.61.1",
+    "prettier": "3.6.2"
+  },
+  "prettier": {
+    "printWidth": 140,
+    "singleQuote": true
+  }
+}

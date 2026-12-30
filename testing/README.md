@@ -124,3 +124,12 @@ VW_TEST_LOG=1 cargo test <name> -- --nocapture
 
 Note this crate is edition 2024, so `gen` is a reserved word — don't use it as a
 variable name in tests.
+
+## Browser tests
+
+[`browser/`](browser/README.md) runs the real web vault against the server.
+
+## CI
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs all of this, clippy, rustfmt and `cargo audit`
+on each push to `main` and on pull requests.
