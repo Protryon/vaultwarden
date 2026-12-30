@@ -109,7 +109,9 @@ impl TwoFactor {
     }
 
     pub async fn find_by_user_official(conn: &Conn, user_uuid: Uuid) -> Result<Vec<Self>> {
-        Ok(conn.query(r"SELECT * FROM twofactor WHERE user_uuid = $1 AND atype < 1000", &[&user_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
+        // Webauthn (7) without a key is off. Removing the last key used to leave that behind, which locked the user out.
+        let sql = r"SELECT * FROM twofactor WHERE user_uuid = $1 AND atype < 1000 AND NOT (atype = 7 AND data = '[]')";
+        Ok(conn.query(sql, &[&user_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
     }
 
     pub async fn find_by_user_and_type(conn: &Conn, user_uuid: Uuid, atype: TwoFactorType) -> Result<Option<Self>> {

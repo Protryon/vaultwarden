@@ -3,8 +3,8 @@
 //
 use std::num::NonZeroU32;
 
-use data_encoding::{Encoding, HEXLOWER};
-use ring::{digest, hmac, pbkdf2};
+use data_encoding::Encoding;
+use ring::{digest, pbkdf2};
 
 static DIGEST_ALG: pbkdf2::Algorithm = pbkdf2::PBKDF2_HMAC_SHA256;
 const OUTPUT_LEN: usize = digest::SHA256_OUTPUT_LEN;
@@ -21,16 +21,6 @@ pub fn hash_password(secret: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
 pub fn verify_password_hash(secret: &[u8], salt: &[u8], previous: &[u8], iterations: u32) -> bool {
     let iterations = NonZeroU32::new(iterations).expect("Iterations can't be zero");
     pbkdf2::verify(DIGEST_ALG, iterations, salt, secret, previous).is_ok()
-}
-
-//
-// HMAC
-//
-pub fn hmac_sign(key: &str, data: &str) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes());
-    let signature = hmac::sign(&key, data.as_bytes());
-
-    HEXLOWER.encode(signature.as_ref())
 }
 
 //

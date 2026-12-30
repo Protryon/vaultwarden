@@ -162,11 +162,11 @@ export async function recoverMember(owner, org, member, newPassword, { resetTwoF
     const count = await fields.count();
     for (let i = 0; i < count; i++) await fields.nth(i).fill(count === 3 && i === 0 ? temporary : newPassword);
     await skipBreachCheck(session.page);
-    const saved = session.page.waitForResponse((r) => r.request().method() !== 'GET' && /\/api\/accounts\/.*password/.test(r.url()));
     await button(session.page, /save|update|change|submit|set/i)
       .last()
       .click();
-    check((await saved).ok(), `saving the password: ${(await saved).status()}`);
+    // Saving logs out every device, this one too, often before it gets the response
+    await session.page.waitForURL(/#\/login/);
     await closeSession(session);
     await closeSession(await login(member.email, newPassword));
   });

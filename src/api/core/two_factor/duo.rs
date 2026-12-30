@@ -9,18 +9,16 @@ use crate::{
     CONFIG,
     api::PasswordData,
     auth::Headers,
-    crypto,
     db::{Conn, DB, EventType, TwoFactor, TwoFactorType, User},
     error::MapResult,
     events::log_user_event,
-    util::get_reqwest_client,
 };
 
-use super::{_generate_recover_code, UserVerify, mint_user_verification_token};
+use super::{_generate_recover_code, UserVerify, duo_oidc::check_duo_keys, mint_user_verification_token};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct DuoData {
-    host: Url,               // Duo API hostname
+    host: String,            // Duo API hostname, without a scheme
     integration_key: String, // integration key
     secret_key: String,      // secret key
 }
@@ -28,14 +26,14 @@ struct DuoData {
 impl DuoData {
     fn global() -> Option<Self> {
         CONFIG.duo.as_ref().map(|duo| Self {
-            host: duo.server.clone(),
+            host: duo.server.host_str().unwrap_or_default().to_string(),
             integration_key: duo.integration_key.clone(),
             secret_key: duo.secret_key.clone(),
         })
     }
     fn msg(s: &str) -> Self {
         Self {
-            host: Url::parse("http://none").unwrap(),
+            host: s.into(),
             integration_key: s.into(),
             secret_key: s.into(),
         }
@@ -45,19 +43,12 @@ impl DuoData {
     }
     fn obscure(self) -> Self {
         let host = self.host;
-        let mut integration_key = self.integration_key;
-        let mut secret_key = self.secret_key;
-
-        let digits = 4;
-        let replaced = "************";
-
-        integration_key.replace_range(digits.., replaced);
-        secret_key.replace_range(digits.., replaced);
+        let obscure = |key: &str| key.chars().take(4).chain("************".chars()).collect();
 
         Self {
             host,
-            integration_key,
-            secret_key,
+            integration_key: obscure(&self.integration_key),
+            secret_key: obscure(&self.secret_key),
         }
     }
 }
@@ -127,7 +118,7 @@ pub async fn get_duo(headers: Headers, data: Json<PasswordData>) -> Result<Json<
 pub struct EnableDuoData {
     #[serde(flatten)]
     verify: UserVerify,
-    host: Url,
+    host: String,
     client_secret: String,
     client_id: String,
 }
@@ -140,6 +131,19 @@ impl From<EnableDuoData> for DuoData {
             secret_key: d.client_secret,
         }
     }
+}
+
+/// The host name out of what the user entered, if it is one of Duo's. The server sends requests there.
+fn parse_duo_host(host: &str) -> Option<String> {
+    let host = host.trim();
+    let url = if host.contains("://") {
+        Url::parse(host)
+    } else {
+        Url::parse(&format!("https://{host}"))
+    };
+    let host = url.ok()?.host_str()?.to_string();
+    let is_duo = host.starts_with("api-") && (host.ends_with(".duosecurity.com") || host.ends_with(".duofederal.com"));
+    is_duo.then_some(host)
 }
 
 fn check_duo_fields_custom(data: &EnableDuoData) -> bool {
@@ -158,11 +162,16 @@ pub async fn activate_duo(headers: Headers, data: Json<EnableDuoData>) -> Result
     data.verify.validate(&user, TwoFactorType::Duo)?;
 
     let (data, data_str) = if check_duo_fields_custom(&data) {
-        let data_req: DuoData = data.into();
+        let mut data_req: DuoData = data.into();
+        data_req.host = parse_duo_host(&data_req.host).map_res("The Duo API hostname is not valid")?;
         let data_str = serde_json::to_value(data_req.clone()).ise()?;
-        duo_api_request("GET", "/auth/v2/check", "", &data_req).await?;
+        check_duo_keys(data_req.integration_key.clone(), data_req.secret_key.clone(), data_req.host.clone()).await?;
         (data_req.obscure(), data_str)
     } else {
+        // Without any keys the user couldn't log in anymore
+        if DuoData::global().is_none() {
+            err!("Enter the client ID, client secret and API hostname of your Duo application");
+        }
         (DuoData::secret(), Value::Null)
     };
 
@@ -182,35 +191,6 @@ pub async fn activate_duo(headers: Headers, data: Json<EnableDuoData>) -> Result
         "clientId": data.integration_key,
         "object": "twoFactorDuo"
     })))
-}
-
-async fn duo_api_request(method: &str, path: &str, params: &str, data: &DuoData) -> Result<()> {
-    use reqwest::{Method, header};
-    use std::str::FromStr;
-
-    // https://duo.com/docs/authapi#api-details
-    let url = format!("https://{}{}", data.host, path);
-    let date = Utc::now().to_rfc2822();
-    let username = &data.integration_key;
-    let fields = [&date, method, data.host.as_ref(), path, params];
-    let password = crypto::hmac_sign(&data.secret_key, &fields.join("\n"));
-
-    let m = Method::from_str(method).unwrap_or_default();
-
-    let client = get_reqwest_client();
-
-    client
-        .request(m, &url)
-        .basic_auth(username, Some(password))
-        .header(header::USER_AGENT, "vaultwarden:Duo/1.0 (Rust)")
-        .header(header::DATE, date)
-        .send()
-        .await
-        .ise()?
-        .error_for_status()
-        .ise()?;
-
-    Ok(())
 }
 
 async fn get_user_duo_data(uuid: Uuid, conn: &Conn) -> Result<DuoStatus> {
@@ -234,15 +214,70 @@ async fn get_user_duo_data(uuid: Uuid, conn: &Conn) -> Result<DuoStatus> {
     Ok(DuoStatus::Disabled(false))
 }
 
-// let (ik, sk, ak, host) = get_duo_keys();
-// Duo Universal (OIDC) only needs (client_id, client_secret, host); the app_key is retained in the
-// tuple for signature compatibility but ignored by the OIDC flow (see `duo_oidc`).
-pub async fn get_duo_keys_email(email: &str, conn: &Conn) -> Result<(String, String, String, Url)> {
+/// The client ID, client secret and API hostname to use for a user
+pub async fn get_duo_keys_email(email: &str, conn: &Conn) -> Result<(String, String, String)> {
     let data = match User::find_by_email(conn, email).await? {
         Some(u) => get_user_duo_data(u.uuid, conn).await?.data(),
         _ => DuoData::global(),
     }
     .map_res("Can't fetch Duo Keys")?;
 
-    Ok((data.integration_key, data.secret_key, CONFIG.duo.as_ref().map(|x| x.app_key.clone()).ok_or(Error::NotFound)?, data.host))
+    Ok((data.integration_key, data.secret_key, data.host))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::{get_duo_keys_email, parse_duo_host};
+    use crate::{
+        db::{TwoFactor, TwoFactorType, User},
+        test_harness::{TestClient, run_db_test},
+    };
+
+    #[test]
+    fn host_must_belong_to_duo() {
+        for host in ["api-1234.duosecurity.com", " api-1234.duosecurity.com ", "https://api-1234.duosecurity.com/"] {
+            assert_eq!(parse_duo_host(host).as_deref(), Some("api-1234.duosecurity.com"), "{host}");
+        }
+        for host in
+            ["", "localhost", "duosecurity.com.example.com", "www.duosecurity.com", "api-1.example/.duosecurity.com", "x@127.0.0.1#.duosecurity.com", "<text>"]
+        {
+            assert_eq!(parse_duo_host(host), None, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_requires_usable_keys() {
+        let client = TestClient::register_and_login().await;
+        let get = client.post("/api/two-factor/get-duo", json!({ "masterPasswordHash": client.master_password_hash })).await;
+        get.assert_ok();
+        assert_eq!(get.json()["enabled"], false, "{}", get.body);
+        let token = &get.json()["userVerificationToken"];
+
+        for (host, id, secret) in [("127.0.0.1:10899", "DIXXXXXXXXXXXXXXXXXX", "secret"), ("api-1.duosecurity.com", "", "")] {
+            let body = json!({ "userVerificationToken": token, "host": host, "clientId": id, "clientSecret": secret });
+            client.put("/api/two-factor/duo", body).await.assert_status(400);
+        }
+        assert_eq!(client.get("/api/two-factor").await.json()["data"], json!([]));
+
+        let body = json!({ "userVerificationToken": token });
+        client.delete_json("/api/two-factor/duo", body).await.assert_ok();
+    }
+
+    /// The keys of a user have to work on a server that has none of its own
+    #[tokio::test]
+    async fn keys_of_the_user_are_enough() {
+        run_db_test(async |db| {
+            let mut user = User::new(format!("duo-{}@test.example", Uuid::new_v4()));
+            user.save(db.conn()).await.unwrap();
+            let data = json!({ "host": "api-1.duosecurity.com", "integration_key": "id", "secret_key": "secret" });
+            TwoFactor::new(user.uuid, TwoFactorType::Duo, data).save(db.conn()).await.unwrap();
+
+            let keys = get_duo_keys_email(&user.email, db.conn()).await.unwrap();
+            assert_eq!(keys, ("id".to_string(), "secret".to_string(), "api-1.duosecurity.com".to_string()));
+        })
+        .await;
+    }
 }

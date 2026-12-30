@@ -291,6 +291,11 @@ pub async fn delete_webauthn(headers: Headers, data: Json<DeleteU2FData>) -> Res
         None => err!("Webauthn entry not found"),
     };
 
+    // The login would still ask for a key when there are none left. Turning the method off is a separate request.
+    if data.len() < 2 {
+        err!("Can't remove the last key, turn off passkeys instead");
+    }
+
     data.remove(item_pos);
     tf.data = serde_json::to_value(data.clone()).ise()?;
     tf.save(&conn).await?;

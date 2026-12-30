@@ -142,7 +142,7 @@ pub async fn activate_yubikey(headers: Headers, data: Json<EnableYubikeyData>) -
         verify_yubikey_otp(yubikey.to_owned()).await?;
     }
 
-    let yubikey_ids: Vec<String> = yubikeys.into_iter().map(|x| (x[..12]).to_owned()).collect();
+    let yubikey_ids: Vec<String> = yubikeys.into_iter().map(|x| x.chars().take(12).collect()).collect();
 
     let yubikey_metadata = YubikeyMetadata {
         keys: yubikey_ids,
@@ -165,9 +165,10 @@ pub async fn validate_yubikey_login(response: &str, twofactor_data: Value) -> Re
     }
 
     let yubikey_metadata: YubikeyMetadata = serde_json::from_value(twofactor_data).ise()?;
-    let response_id = &response[..12];
+    // Not a slice index, as that panics within a character
+    let is_registered = response.get(..12).is_some_and(|id| yubikey_metadata.keys.iter().any(|key| key == id));
 
-    if !yubikey_metadata.keys.contains(&response_id.to_owned()) {
+    if !is_registered {
         err!("Given Yubikey is not registered");
     }
 

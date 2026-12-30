@@ -125,7 +125,7 @@ async fn post_admin_login(mut jar: CookieJar, ip: ClientIp, data: Form<LoginForm
     let jwt = encode_jwt(&claims);
 
     let cookie = Cookie::build((COOKIE_NAME, jwt))
-        .path(admin_path().to_string())
+        .path(admin_path().path().to_string())
         .max_age(cookie::time::Duration::minutes(CONFIG.advanced.admin_session_lifetime))
         .same_site(SameSite::Strict)
         .http_only(true)
@@ -235,7 +235,7 @@ lazy_static::lazy_static! {
     static ref FOLDER_CONFIG: Vec<FieldInfo> = vec![
         FieldInfo::new("data", "Data folder", "Main data folder", CONFIG.folders.data.to_string_lossy(), FieldType::Text),
         FieldInfo::new_short("icon_cache", "Icon cache folder", CONFIG.folders.icon_cache().to_string_lossy(), FieldType::Text),
-        FieldInfo::new_short("attachments", "Icon cache folder", CONFIG.folders.attachments().to_string_lossy(), FieldType::Text),
+        FieldInfo::new_short("attachments", "Attachments folder", CONFIG.folders.attachments().to_string_lossy(), FieldType::Text),
         FieldInfo::new_short("sends", "Sends folder", CONFIG.folders.sends().to_string_lossy(), FieldType::Text),
         FieldInfo::new("tmp", "Temp folder", "Used for storing temporary file uploads", CONFIG.folders.tmp().to_string_lossy(), FieldType::Text),
         FieldInfo::new_short("templates", "Templates folder", CONFIG.folders.templates().to_string_lossy(), FieldType::Text),
@@ -244,8 +244,8 @@ lazy_static::lazy_static! {
     ];
     static ref PUSH_CONFIG: Vec<FieldInfo> = vec![
         FieldInfo::new_short("relay_uri", "Push relay base uri", CONFIG.push.as_ref().map(|x| x.relay_uri.as_str()).unwrap_or_default(), FieldType::Text),
-        FieldInfo::new("installation_id", "Push relay base uri", "The installation id from https://bitwarden.com/host", CONFIG.push.as_ref().map(|x| &*x.installation_id).unwrap_or_default(), FieldType::Password),
-        FieldInfo::new("installation_key", "Push relay base uri", "The installation key from https://bitwarden.com/host", CONFIG.push.as_ref().map(|x| &*x.installation_key).unwrap_or_default(), FieldType::Password),
+        FieldInfo::new("installation_id", "Installation ID", "The installation id from https://bitwarden.com/host", CONFIG.push.as_ref().map(|x| &*x.installation_id).unwrap_or_default(), FieldType::Password),
+        FieldInfo::new("installation_key", "Installation key", "The installation key from https://bitwarden.com/host", CONFIG.push.as_ref().map(|x| &*x.installation_key).unwrap_or_default(), FieldType::Password),
     ];
     static ref JOBS_CONFIG: Vec<FieldInfo> = vec![
         FieldInfo::new("job_poll_interval_ms", "Job scheduler poll interval", "How often the job scheduler thread checks for jobs to run. Set to 0 to globally disable scheduled jobs.", CONFIG.jobs.job_poll_interval_ms, FieldType::Number),
@@ -329,7 +329,7 @@ lazy_static::lazy_static! {
         FieldInfo::new("from_address", "From Address", "Originating email address", CONFIG.smtp.as_ref().map(|x| x.from_address.clone()), FieldType::Text),
         FieldInfo::new("from_name", "From Name", "Name attached to email", CONFIG.smtp.as_ref().map(|x| x.from_name.clone()), FieldType::Text),
         FieldInfo::new("username", "SMTP Username", "SMTP Username. Optional.", CONFIG.smtp.as_ref().map(|x| x.username.clone()), FieldType::Text),
-        FieldInfo::new("password", "SMTP Password", "SMTP Password. Optional.", CONFIG.smtp.as_ref().map(|x| x.password.clone()), FieldType::Text),
+        FieldInfo::new("password", "SMTP Password", "SMTP Password. Optional.", CONFIG.smtp.as_ref().map(|x| x.password.clone()), FieldType::Password),
         FieldInfo::new("timeout", "SMTP connection timeout", "Number of seconds when to stop trying to connect to the SMTP server", CONFIG.smtp.as_ref().map(|x| x.timeout), FieldType::Number),
         FieldInfo::new("helo_name", "Server name sent during HELO", "By default this value should be is on the machine's hostname, but might need to be changed in case it trips some anti-spam filters", CONFIG.smtp.as_ref().map(|x| x.helo_name.clone()), FieldType::Text),
         FieldInfo::new("embed_images", "Embed images as email attachments.", "True by default.", CONFIG.smtp.as_ref().map(|x| x.embed_images), FieldType::Checkbox),
@@ -338,9 +338,9 @@ lazy_static::lazy_static! {
         FieldInfo::new("accept_invalid_hostnames", "Accept Invalid Hostnames (Know the risks!)", "DANGEROUS: Allow invalid hostnames. This option introduces significant vulnerabilities to man-in-the-middle attacks!", CONFIG.smtp.as_ref().map(|x| x.accept_invalid_hostnames), FieldType::Checkbox),
     ];
     static ref EMAIL_2FA_CONFIG: Vec<FieldInfo> = vec![
-        FieldInfo::new("email_token_size", "Email token size", "Number of digits in an email 2FA token (min: 6, max: 255). Note that the Bitwarden clients are hardcoded to mention 6 digit codes regardless of this setting.", CONFIG.yubico.as_ref().map(|x| x.client_id.clone()).unwrap_or_default(), FieldType::Number),
-        FieldInfo::new("email_expiration_time", "Token expiration time", "Maximum time in seconds a token is valid. The time the user has to open email client and copy token.", CONFIG.yubico.as_ref().map(|x| x.secret_key.as_str()).unwrap_or_default(), FieldType::Number),
-        FieldInfo::new("email_attempts_limit", "Maximum attempts", "Maximum attempts before an email token is reset and a new email will need to be sent.", CONFIG.yubico.as_ref().and_then(|x| x.server.as_ref().map(|x| x.as_str())).unwrap_or_default(), FieldType::Number),
+        FieldInfo::new("email_token_size", "Email token size", "Number of digits in an email 2FA token (min: 6, max: 255). Note that the Bitwarden clients are hardcoded to mention 6 digit codes regardless of this setting.", CONFIG.email_2fa.as_ref().map(|x| x.email_token_size), FieldType::Number),
+        FieldInfo::new("email_expiration_time", "Token expiration time", "Maximum time in seconds a token is valid. The time the user has to open email client and copy token.", CONFIG.email_2fa.as_ref().map(|x| x.email_expiration_time), FieldType::Number),
+        FieldInfo::new("email_attempts_limit", "Maximum attempts", "Maximum attempts before an email token is reset and a new email will need to be sent.", CONFIG.email_2fa.as_ref().map(|x| x.email_attempts_limit), FieldType::Number),
     ];
 }
 
@@ -410,11 +410,11 @@ async fn get_user_or_404(uuid: Uuid, conn: &Conn) -> Result<User> {
 
 async fn invite_user(_token: AdminToken, data: Json<InviteData>) -> Result<Json<Value>> {
     let data: InviteData = data.0;
-    let email = data.email.clone();
+    let email = data.email.trim().to_lowercase();
 
     let conn = DB.get().await.map_err(Error::internal)?;
 
-    if User::find_by_email(&conn, &data.email).await?.is_some() {
+    if User::find_by_email(&conn, &email).await?.is_some() {
         err_code!("User already exists", StatusCode::Conflict)
     }
 
@@ -447,7 +447,7 @@ async fn test_smtp(_token: AdminToken, data: Json<InviteData>) -> Result<()> {
 }
 
 async fn logout(mut cookies: CookieJar) -> (CookieJar, Url) {
-    cookies = cookies.remove(Cookie::build((COOKIE_NAME, "")).path(admin_path().to_string()).build());
+    cookies = cookies.remove(Cookie::build((COOKIE_NAME, "")).path(admin_path().path().to_string()).build());
     (cookies, admin_path())
 }
 
@@ -493,7 +493,7 @@ async fn users_overview(_token: AdminToken) -> Result<Html<String>> {
 async fn get_user_by_mail_json(Path(mail): Path<String>, _token: AdminToken) -> Result<Json<Value>> {
     let conn = DB.get().await.map_err(Error::internal)?;
 
-    if let Some(u) = User::find_by_email(&conn, &mail).await? {
+    if let Some(u) = User::find_by_email(&conn, &mail.to_lowercase()).await? {
         let mut usr = u.to_json(&conn).await?;
         usr["userEnabled"] = json!(u.enabled);
         usr["createdAt"] = json!(format_naive_datetime_local(u.created_at, DT_FMT));
@@ -513,26 +513,11 @@ async fn get_user_json(Path(uuid): Path<Uuid>, _token: AdminToken) -> Result<Jso
     Ok(Json(usr))
 }
 
-async fn delete_user(Path(uuid): Path<Uuid>, token: AdminToken, conn: AutoTxn) -> Result<()> {
+async fn delete_user(Path(uuid): Path<Uuid>, _token: AdminToken, conn: AutoTxn) -> Result<()> {
     let user = get_user_or_404(uuid, &conn).await?;
 
-    // Get the user_org records before deleting the actual user
-    let user_orgs = UserOrganization::find_by_user(&conn, uuid).await?;
+    // Not logged for the user's organizations, as the events about a user go away with the account
     user.delete(&conn).await?;
-
-    for user_org in user_orgs {
-        log_event(
-            EventType::OrganizationUserRemoved,
-            uuid,
-            user_org.organization_uuid,
-            Uuid::default(),
-            14, // Use UnknownBrowser type
-            Utc::now(),
-            token.ip.ip,
-            &conn,
-        )
-        .await?;
-    }
     conn.commit().await?;
 
     Ok(())
@@ -658,7 +643,7 @@ async fn update_user_org_type(token: AdminToken, data: Json<UserOrgTypeData>) ->
         EventType::OrganizationUserUpdated,
         data.user_uuid,
         data.org_uuid,
-        Uuid::default(),
+        None,
         14, // Use UnknownBrowser type
         Utc::now(),
         token.ip.ip,
@@ -955,7 +940,7 @@ impl<'a> FromRequestParts<'a> for AdminToken {
 
         if decode_admin(access_token).is_err() {
             // Remove admin cookie
-            cookies = cookies.remove(Cookie::build((COOKIE_NAME, "")).path(admin_path().to_string()).build());
+            cookies = cookies.remove(Cookie::build((COOKIE_NAME, "")).path(admin_path().path().to_string()).build());
             error!("Invalid or expired admin JWT. IP: {}.", ip.ip);
             return Err(Error::response((cookies, admin_path())));
         }
@@ -963,5 +948,275 @@ impl<'a> FromRequestParts<'a> for AdminToken {
         Ok(Self {
             ip,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::{Client, Method, StatusCode, redirect::Policy};
+    use serde_json::{Value, json};
+
+    use super::COOKIE_NAME;
+    use crate::test_harness::TestClient;
+
+    // The server listens here, see testing/test-config.yaml
+    const ADMIN: &str = "http://127.0.0.1:10899/admin";
+
+    struct Admin(Client);
+
+    impl Admin {
+        async fn logged_out() -> Admin {
+            // Starts the server
+            TestClient::new().await;
+            Admin(Client::builder().cookie_store(true).redirect(Policy::none()).build().unwrap())
+        }
+
+        async fn login() -> Admin {
+            let admin = Admin::logged_out().await;
+            let response = admin.0.post(ADMIN).form(&[("token", "test")]).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let cookie = response.headers()["set-cookie"].to_str().unwrap();
+            for attribute in ["HttpOnly", "SameSite=Strict", "Path=/admin;"] {
+                assert!(format!("{cookie};").contains(attribute), "{attribute} is missing in {cookie}");
+            }
+            admin
+        }
+
+        async fn send(&self, method: Method, path: &str, body: Value) -> (u16, String) {
+            let response = self.0.request(method, format!("{ADMIN}{path}")).json(&body).send().await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+
+        async fn get(&self, path: &str) -> String {
+            let (status, body) = self.send(Method::GET, path, Value::Null).await;
+            assert_eq!(status, 200, "GET {path}: {body}");
+            body
+        }
+
+        async fn json(&self, path: &str) -> Value {
+            serde_json::from_str(&self.get(path).await).unwrap()
+        }
+
+        async fn post(&self, path: &str, body: Value) {
+            let (status, body) = self.send(Method::POST, path, body).await;
+            assert!((200..300).contains(&status), "POST {path}: {status} {body}");
+        }
+    }
+
+    async fn login_works(client: &TestClient) -> bool {
+        let form = [
+            ("grant_type", "password"),
+            ("username", client.email.as_str()),
+            ("password", client.master_password_hash.as_str()),
+            ("scope", "api offline_access"),
+            ("client_id", "web"),
+            ("device_identifier", client.device_id.as_str()),
+            ("device_name", "test-harness"),
+            ("device_type", "14"),
+        ];
+        client.post_form("/identity/connect/token", &form).await.status == 200
+    }
+
+    #[tokio::test]
+    async fn everything_requires_a_login() {
+        let admin = Admin::logged_out().await;
+        let user = TestClient::register_and_login().await;
+        let org = user.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let id = user.user_id.unwrap();
+
+        let get = ["/users", "/users/overview", "/organizations/overview", "/diagnostics", "/diagnostics/config"].map(ToString::to_string);
+        let get = get.into_iter().chain([format!("/users/{id}"), format!("/users/by-mail/{}", user.email)]).map(|path| (Method::GET, path));
+        let post = ["/invite", "/test/smtp", "/users/org_type"].map(ToString::to_string).into_iter();
+        let post = post.chain(["delete", "deauth", "disable", "remove-2fa", "enable", "invite/resend"].map(|action| format!("/users/{id}/{action}")));
+        let post = post.chain([format!("/organizations/{org}/delete")]).map(|path| (Method::POST, path));
+
+        let body = json!({ "email": user.email, "user_type": 0, "user_uuid": id, "org_uuid": org });
+        for (method, path) in get.chain(post) {
+            for cookie in ["", "x.y.z", user.token.as_deref().unwrap()] {
+                let request = admin.0.request(method.clone(), format!("{ADMIN}{path}")).json(&body).header("cookie", format!("{COOKIE_NAME}={cookie}"));
+                let response = request.send().await.unwrap();
+                assert!(response.status().is_redirection(), "{method} {path}: {}", response.status());
+                assert_eq!(response.headers()["location"], "http://localhost:10899/admin");
+            }
+        }
+        user.get("/api/accounts/profile").await.assert_ok();
+        user.get(&format!("/api/organizations/{org}")).await.assert_ok();
+
+        // The start page shows the login instead
+        assert!(admin.get("").await.contains("type=\"password\""));
+    }
+
+    #[tokio::test]
+    async fn login_and_logout() {
+        let admin = Admin::logged_out().await;
+        let response = admin.0.post(ADMIN).form(&[("token", "wrong")]).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key("set-cookie"));
+        assert!(response.text().await.unwrap().contains("Invalid admin token"));
+
+        let admin = Admin::login().await;
+        admin.get("/users").await;
+        assert!((300..400).contains(&admin.send(Method::GET, "/logout", Value::Null).await.0));
+        assert!((300..400).contains(&admin.send(Method::GET, "/users", Value::Null).await.0));
+    }
+
+    #[tokio::test]
+    async fn pages_render() {
+        let user = TestClient::register_and_login().await;
+        user.create_login_cipher("2.item|mac").await;
+        let org = user.create_org("Listed Org").await["id"].as_str().unwrap().to_string();
+        let admin = Admin::login().await;
+
+        let settings = admin.get("").await;
+        assert!(settings.contains("Email token size"));
+        assert!(admin.get("/users/overview").await.contains(&user.email));
+        assert!(admin.get("/organizations/overview").await.contains(&org));
+        assert!(admin.get("/diagnostics").await.contains("PostgreSQL"));
+        admin.get("/diagnostics/config").await;
+    }
+
+    /// Whoever looks over the shoulder of an admin must not see these
+    #[test]
+    fn secrets_are_password_fields() {
+        // The tables read the global config
+        tokio::runtime::Runtime::new().unwrap().block_on(crate::test_harness::init_globals());
+        let groups = [&*super::PUSH_CONFIG, &*super::SETTINGS_CONFIG, &*super::YUBICO_CONFIG, &*super::DUO_CONFIG, &*super::SMTP_CONFIG];
+        let secrets = ["installation_key", "admin_token", "secret_key", "app_key", "password", "hibp_api_key"];
+        let mut found = 0;
+        for field in groups.into_iter().flatten().filter(|field| secrets.contains(&field.name.as_str())) {
+            assert!(matches!(field.type_, super::FieldType::Password), "{} is shown", field.name);
+            found += 1;
+        }
+        assert_eq!(found, 7);
+    }
+
+    #[tokio::test]
+    async fn find_users() {
+        let user = TestClient::register_and_login().await;
+        let id = user.user_id.unwrap();
+        let admin = Admin::login().await;
+
+        let all = admin.json("/users").await;
+        assert!(all.as_array().unwrap().iter().any(|u| u["email"] == user.email));
+        for path in [format!("/users/{id}"), format!("/users/by-mail/{}", user.email)] {
+            let found = admin.json(&path).await;
+            assert_eq!(found["id"], id.to_string());
+            assert_eq!(found["userEnabled"], true);
+        }
+        for path in ["/users/00000000-0000-0000-0000-000000000000", "/users/by-mail/nobody@test.example"] {
+            assert_eq!(admin.send(Method::GET, path, Value::Null).await.0, 404, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_and_enable_a_user() {
+        let user = TestClient::register_and_login().await;
+        let path = format!("/users/{}", user.user_id.unwrap());
+        let admin = Admin::login().await;
+
+        admin.post(&format!("{path}/disable"), Value::Null).await;
+        user.get("/api/accounts/profile").await.assert_status(401);
+        assert!(!login_works(&user).await);
+        assert_eq!(admin.json(&path).await["userEnabled"], false);
+
+        admin.post(&format!("{path}/enable"), Value::Null).await;
+        assert!(login_works(&user).await);
+    }
+
+    #[tokio::test]
+    async fn end_the_sessions_of_a_user() {
+        let user = TestClient::register_and_login().await;
+        Admin::login().await.post(&format!("/users/{}/deauth", user.user_id.unwrap()), Value::Null).await;
+        user.get("/api/accounts/profile").await.assert_status(401);
+        assert!(login_works(&user).await);
+    }
+
+    #[tokio::test]
+    async fn turn_off_two_step_login() {
+        let user = TestClient::register_and_login().await;
+        user.enable_totp().await;
+        assert!(!login_works(&user).await);
+        Admin::login().await.post(&format!("/users/{}/remove-2fa", user.user_id.unwrap()), Value::Null).await;
+        assert!(login_works(&user).await);
+    }
+
+    #[tokio::test]
+    async fn delete_a_user() {
+        let user = TestClient::register_and_login().await;
+        let owner = TestClient::register_and_login().await;
+        let org = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        owner.add_org_member(&org, &user).await;
+        user.create_login_cipher("2.item|mac").await;
+
+        let admin = Admin::login().await;
+        let path = format!("/users/{}", user.user_id.unwrap());
+        admin.post(&format!("{path}/delete"), Value::Null).await;
+        assert_eq!(admin.send(Method::GET, &path, Value::Null).await.0, 404);
+        assert!(!login_works(&user).await);
+        let members = owner.get(&format!("/api/organizations/{org}/users")).await.json();
+        assert_eq!(members["data"].as_array().unwrap().len(), 1, "{members}");
+    }
+
+    #[tokio::test]
+    async fn invite_a_user() {
+        let admin = Admin::login().await;
+        let mut user = TestClient::new().await;
+        let invite = json!({ "email": user.email });
+        let (status, body) = admin.send(Method::POST, "/invite", invite.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        let upper_case = json!({ "email": user.email.to_uppercase() });
+        for repeated in [invite, upper_case] {
+            assert_eq!(admin.send(Method::POST, "/invite", repeated).await.0, 409);
+        }
+        admin.post(&format!("/users/{id}/invite/resend"), Value::Null).await;
+
+        user.register().await;
+        user.login().await;
+        assert_eq!(user.user_id.unwrap().to_string(), id);
+        assert_eq!(admin.send(Method::POST, &format!("/users/{id}/invite/resend"), Value::Null).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn test_mail_needs_a_mail_server() {
+        let (status, body) = Admin::login().await.send(Method::POST, "/test/smtp", json!({ "email": "a@test.example" })).await;
+        assert_eq!(status, 400);
+        assert!(body.contains("Mail is not enabled"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn change_the_role_of_a_member() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        owner.add_org_member(&org, &member).await;
+        let admin = Admin::login().await;
+        let change = |user: &TestClient, role: i32| json!({ "user_type": role, "user_uuid": user.user_id.unwrap(), "org_uuid": org });
+
+        // An organization needs an owner
+        let (status, body) = admin.send(Method::POST, "/users/org_type", change(&owner, 2)).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("last owner"), "{body}");
+
+        admin.post("/users/org_type", change(&member, 0)).await;
+        admin.post("/users/org_type", change(&owner, 2)).await;
+        let members = member.get(&format!("/api/organizations/{org}/users")).await.json();
+        for (user, role) in [(&member, 0), (&owner, 2)] {
+            let found = members["data"].as_array().unwrap().iter().find(|m| m["email"] == user.email).unwrap();
+            assert_eq!(found["type"], role, "{members}");
+        }
+        let stranger = TestClient::register_and_login().await;
+        assert_eq!(admin.send(Method::POST, "/users/org_type", change(&stranger, 0)).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn delete_an_organization() {
+        let owner = TestClient::register_and_login().await;
+        let org = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let path = format!("/organizations/{org}/delete");
+        let admin = Admin::login().await;
+        admin.post(&path, Value::Null).await;
+        assert_eq!(owner.get("/api/sync").await.json()["profile"]["organizations"], json!([]));
+        assert_eq!(admin.send(Method::POST, &path, Value::Null).await.0, 404);
     }
 }

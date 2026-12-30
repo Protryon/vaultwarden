@@ -48,7 +48,8 @@ pub async fn log_event(
     event_type: EventType,
     source_uuid: Uuid,
     organization_uuid: Uuid,
-    act_user_uuid: Uuid,
+    // None if an admin of the server did it
+    act_user_uuid: impl Into<Option<Uuid>>,
     device_type: i32,
     event_date: DateTime<Utc>,
     ip: IpAddr,
@@ -57,7 +58,7 @@ pub async fn log_event(
     if !CONFIG.settings.org_events_enabled {
         return Ok(());
     }
-    _log_event(event_type, source_uuid, organization_uuid, act_user_uuid, device_type, event_date, ip, conn).await
+    _log_event(event_type, source_uuid, organization_uuid, act_user_uuid.into(), device_type, event_date, ip, conn).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,7 +66,7 @@ async fn _log_event(
     event_type: EventType,
     source_uuid: Uuid,
     organization_uuid: Uuid,
-    act_user_uuid: Uuid,
+    act_user_uuid: Option<Uuid>,
     device_type: i32,
     event_date: DateTime<Utc>,
     ip: IpAddr,
@@ -102,7 +103,7 @@ async fn _log_event(
     }
 
     event.organization_uuid = Some(organization_uuid);
-    event.act_user_uuid = Some(act_user_uuid);
+    event.act_user_uuid = act_user_uuid;
     event.device_type = Some(device_type);
     event.ip_address = Some(ip.to_string());
     event.save(conn).await?;

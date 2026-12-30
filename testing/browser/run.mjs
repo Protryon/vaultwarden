@@ -25,6 +25,7 @@ const both = ['v1', 'v2'].map((accounts) => ({ server: 'plain', accounts }));
 const flows = {
   personal: both,
   security: both,
+  'security-keys': [{ server: 'plain', accounts: 'v2' }],
   organization: both,
   'organization-items': both,
   recovery: both,

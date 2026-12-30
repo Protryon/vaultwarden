@@ -276,3 +276,136 @@ pub async fn get_device_verification_settings(_headers: Headers) -> Json<Value> 
         "object":"deviceVerificationSettings"
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::test_harness::TestClient;
+
+    async fn login(client: &TestClient, extra: &[(&str, &str)]) -> crate::test_harness::TestResponse {
+        let mut form = vec![
+            ("grant_type", "password"),
+            ("username", client.email.as_str()),
+            ("password", client.master_password_hash.as_str()),
+            ("scope", "api offline_access"),
+            ("client_id", "web"),
+            ("device_identifier", client.device_id.as_str()),
+            ("device_name", "test-harness"),
+            ("device_type", "14"),
+        ];
+        form.extend_from_slice(extra);
+        client.post_form("/identity/connect/token", &form).await
+    }
+
+    #[tokio::test]
+    async fn disable_with_the_password() {
+        let client = TestClient::register_and_login().await;
+        client.enable_totp().await;
+        for method in ["post", "put"] {
+            let body = json!({ "masterPasswordHash": "wrong", "type": 0 });
+            let response = match method {
+                "post" => client.post("/api/two-factor/disable", body).await,
+                _ => client.put("/api/two-factor/disable", body).await,
+            };
+            response.assert_status(400);
+        }
+        assert_eq!(client.get("/api/two-factor").await.json()["data"][0]["enabled"], true);
+
+        // Old clients send the type as a string
+        let body = json!({ "masterPasswordHash": client.master_password_hash, "type": "0" });
+        let disabled = client.post("/api/two-factor/disable", body).await;
+        disabled.assert_ok();
+        assert_eq!(disabled.json(), json!({ "enabled": false, "type": 0, "object": "twoFactorProvider" }));
+        login(&client, &[]).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn recovery_code_needs_password_and_code() {
+        let client = TestClient::register_and_login().await;
+        client.enable_totp().await;
+        let code = client.post("/api/two-factor/get-recover", json!({ "masterPasswordHash": client.master_password_hash })).await.json()["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        client.post("/api/two-factor/get-recover", json!({ "masterPasswordHash": "wrong" })).await.assert_status(400);
+
+        for (password, code) in [("wrong", code.as_str()), (client.master_password_hash.as_str(), "WRONG")] {
+            let body = json!({ "email": client.email, "masterPasswordHash": password, "recoveryCode": code });
+            client.post("/api/two-factor/recover", body).await.assert_status(400);
+        }
+        login(&client, &[]).await.assert_status(400);
+    }
+
+    /// Every provider refuses a request without a proof of who sends it
+    #[tokio::test]
+    async fn management_needs_verification() {
+        let client = TestClient::register_and_login().await;
+        for provider in ["authenticator", "email", "duo", "yubikey", "webauthn/all"] {
+            for body in [json!({}), json!({ "masterPasswordHash": "wrong" }), json!({ "userVerificationToken": "x.y.z" })] {
+                client.delete_json(&format!("/api/two-factor/{provider}"), body).await.assert_status(400);
+            }
+        }
+        for get in ["get-authenticator", "get-email", "get-duo", "get-webauthn"] {
+            client.post(&format!("/api/two-factor/{get}"), json!({ "masterPasswordHash": "wrong" })).await.assert_status(400);
+        }
+        let other = TestClient::register_and_login().await;
+        let token = other.post("/api/two-factor/get-email", json!({ "masterPasswordHash": other.master_password_hash })).await.json();
+        let body = json!({ "userVerificationToken": token["userVerificationToken"] });
+        client.delete_json("/api/two-factor/email", body.clone()).await.assert_status(400);
+        other.delete_json("/api/two-factor/email", body).await.assert_ok();
+    }
+
+    /// The test server has neither mail nor a YubiKey account
+    #[tokio::test]
+    async fn providers_that_are_not_configured() {
+        let client = TestClient::register_and_login().await;
+        let password = json!({ "masterPasswordHash": client.master_password_hash });
+
+        let yubikey = client.post("/api/two-factor/get-yubikey", password.clone()).await;
+        yubikey.assert_status(400);
+        assert!(yubikey.body.contains("Yubico support is disabled"), "{}", yubikey.body);
+        let mut body = password.clone();
+        body["key1"] = "cccccccccccccccccccccccccccccccccccccccccccc".into();
+        body["nfc"] = false.into();
+        client.put("/api/two-factor/yubikey", body).await.assert_status(400);
+
+        let email = client.post("/api/two-factor/get-email", password.clone()).await;
+        email.assert_ok();
+        assert_eq!((&email.json()["enabled"], &email.json()["email"]), (&json!(false), &Value::Null));
+        let mut body = password.clone();
+        body["email"] = client.email.clone().into();
+        client.post("/api/two-factor/send-email", body.clone()).await.assert_status(400);
+        client.post("/api/two-factor/send-email-login", body.clone()).await.assert_status(400);
+        body["token"] = "123456".into();
+        assert!((400..500).contains(&client.put("/api/two-factor/email", body).await.status));
+
+        assert_eq!(client.get("/api/two-factor").await.json()["data"], json!([]));
+        client.get("/api/two-factor/get-device-verification-settings").await.assert_ok();
+    }
+
+    /// Removing the last security key used to leave the provider on without any key
+    #[tokio::test]
+    async fn security_keys_without_a_key_are_off() {
+        let client = TestClient::register_and_login().await;
+        client.sql("INSERT INTO twofactor (user_uuid, atype, enabled, data) VALUES ($1, 7, true, '[]')", &[&client.user_id.unwrap()]).await;
+        assert_eq!(client.get("/api/two-factor").await.json()["data"], json!([]));
+        login(&client, &[]).await.assert_ok();
+    }
+
+    /// `two_factor_token` is what the user typed, so nothing in it may break the server
+    #[tokio::test]
+    async fn odd_yubikey_codes_are_refused() {
+        let client = TestClient::register_and_login().await;
+        let data = r#"{"keys":["cccccccccccc"],"nfc":true}"#;
+        client.sql("INSERT INTO twofactor (user_uuid, atype, enabled, data) VALUES ($1, 3, true, $2)", &[&client.user_id.unwrap(), &data]).await;
+        let challenge = login(&client, &[]).await;
+        challenge.assert_status(400);
+        assert_eq!(challenge.json()["TwoFactorProviders2"]["3"], json!({ "Nfc": true }));
+        // 44 bytes, with a character across the end of the key's id
+        let split = format!("ccccccccccc\u{e9}{}", "c".repeat(31));
+        for code in ["", "short", &split, &"c".repeat(44)] {
+            login(&client, &[("two_factor_provider", "3"), ("two_factor_token", code)]).await.assert_status(400);
+        }
+    }
+}

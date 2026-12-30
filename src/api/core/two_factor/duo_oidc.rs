@@ -24,8 +24,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    CONFIG,
     api::core::two_factor::duo::get_duo_keys_email,
+    config::PUBLIC_NO_TRAILING_SLASH,
     crypto,
     db::{Conn, DB, Event, EventType, TwoFactorDuoContext},
     util::get_reqwest_client,
@@ -314,7 +314,7 @@ pub async fn purge_duo_contexts() {
 // Construct the url that Duo should redirect users to.
 fn make_callback_url(client_name: &str) -> Result<String> {
     // Location of this application (public URL), with a trailing slash so `join` treats it as a base.
-    let base = match Url::parse(&format!("{}/", CONFIG.settings.public)) {
+    let base = match Url::parse(&format!("{}/", *PUBLIC_NO_TRAILING_SLASH)) {
         Ok(url) => url,
         Err(e) => err!(format!("Error parsing configured public URL (check your configuration): {e:?}")),
     };
@@ -330,13 +330,18 @@ fn make_callback_url(client_name: &str) -> Result<String> {
 }
 
 // Pre-redirect first stage of the Duo OIDC authentication flow.
+/// Checks new keys the way a login uses them, so that the user can't get locked out by a typo.
+pub async fn check_duo_keys(client_id: String, client_secret: String, host: String) -> Result<()> {
+    DuoClient::new(client_id, client_secret, host, String::new()).health_check().await
+}
+
 // Returns the "AuthUrl" that should be returned to clients for MFA.
 pub async fn get_duo_auth_url(conn: &Conn, email: &str, client_id: &str, device_identifier: Uuid) -> Result<String> {
-    let (ik, sk, _, host) = get_duo_keys_email(email, conn).await?;
+    let (ik, sk, host) = get_duo_keys_email(email, conn).await?;
 
     let callback_url = make_callback_url(client_id)?;
 
-    let client = DuoClient::new(ik, sk, host.host_str().unwrap_or_default().to_string(), callback_url);
+    let client = DuoClient::new(ik, sk, host, callback_url);
 
     client.health_check().await?;
 
@@ -368,7 +373,7 @@ pub async fn validate_duo_login(conn: &Conn, user_uuid: Uuid, email: &str, two_f
     let code = split[0];
     let state = split[1];
 
-    let (ik, sk, _, host) = get_duo_keys_email(email, conn).await?;
+    let (ik, sk, host) = get_duo_keys_email(email, conn).await?;
 
     // Get and consume the context by the state reported by the client.
     let Some(ctx) = extract_context(conn, state).await? else {
@@ -386,7 +391,7 @@ pub async fn validate_duo_login(conn: &Conn, user_uuid: Uuid, email: &str, two_f
     }
 
     let callback_url = make_callback_url(client_id)?;
-    let client = DuoClient::new(ik, sk, host.host_str().unwrap_or_default().to_string(), callback_url);
+    let client = DuoClient::new(ik, sk, host, callback_url);
 
     client.health_check().await?;
 
@@ -399,5 +404,17 @@ pub async fn validate_duo_login(conn: &Conn, user_uuid: Uuid, email: &str, two_f
             Event::new(EventType::UserFailedLogIn2fa, None).with_user_uuid(user_uuid).save(conn).await?;
             err!("Error validating duo authentication")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_callback_url;
+    use crate::test_harness::init_globals;
+
+    #[tokio::test]
+    async fn callback_url_has_a_single_slash() {
+        init_globals().await;
+        assert_eq!(make_callback_url("web").unwrap(), "http://localhost:10899/duo-redirect-connector.html?client=web");
     }
 }

@@ -502,6 +502,15 @@ impl TestClient {
         self.send(self.request(reqwest::Method::DELETE, path).json(&body)).await
     }
 
+    /// Runs SQL on the database of the integration server, for states that the API can't produce.
+    pub async fn sql(&self, statement: &str, params: &[&(dyn tokio_postgres::types::ToSql + Sync)]) -> u64 {
+        let (db, task) = connect(&crate::CONFIG.db.database).await.expect("connect to the integration database");
+        let rows = db.execute(statement, params).await.expect("run SQL");
+        drop(db);
+        task.abort();
+        rows
+    }
+
     // --- fixtures -----------------------------------------------------------
     // Convenience builders returning the created object's JSON. All values are
     // opaque "encrypted" strings — the server never decrypts them.

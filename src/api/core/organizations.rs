@@ -4388,4 +4388,20 @@ mod tests {
         owner.put(&url, json!({ "enabled": false, "data": null })).await.assert_ok();
         assert_eq!(owner.get(&url).await.json()["enabled"], false);
     }
+
+    /// Without mail there is no link to follow: whoever registers with the address is a member
+    #[tokio::test]
+    async fn invite_without_mail_and_without_an_account() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let mut invited = TestClient::new().await;
+        let body = json!({ "emails": [invited.email], "type": 2, "collections": [], "groups": [], "accessAll": true });
+        owner.post(&format!("/api/organizations/{org_id}/users/invite"), body).await.assert_ok();
+
+        invited.register().await;
+        invited.login().await;
+        let members = owner.get(&format!("/api/organizations/{org_id}/users")).await.json();
+        let member = members["data"].as_array().unwrap().iter().find(|m| m["email"] == invited.email).unwrap().clone();
+        assert_eq!(member["status"], 1, "should only need confirming: {member}");
+    }
 }

@@ -19,7 +19,9 @@ impl Invitation {
         if self.email.trim().is_empty() {
             err!("Invitation email can't be empty")
         }
-        conn.execute("INSERT INTO invitations (email) VALUES ($1) ON CONFLICT (email) DO NOTHING", &[&self.email]).await.ise()?;
+        // The table has no unique key on the email address
+        let sql = "INSERT INTO invitations (email) SELECT $1::TEXT WHERE NOT EXISTS (SELECT 1 FROM invitations WHERE email = $1)";
+        conn.execute(sql, &[&self.email]).await.ise()?;
         Ok(())
     }
 
@@ -29,7 +31,7 @@ impl Invitation {
     }
 
     pub async fn find_by_email(conn: &Conn, email: &str) -> Result<Option<Self>> {
-        Ok(conn.query_opt(r"SELECT * FROM invitations WHERE email = $1", &[&email]).await.ise()?.map(|x| Invitation {
+        Ok(conn.query_opt(r"SELECT * FROM invitations WHERE email = $1 LIMIT 1", &[&email]).await.ise()?.map(|x| Invitation {
             email: x.get(0),
         }))
     }
