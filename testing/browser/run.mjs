@@ -17,10 +17,11 @@ const parallel = Number(process.env.JOBS || Math.max(2, Math.floor(os.cpus().len
 const dbServer = { container: process.env.DB_CONTAINER || 'vaultwarden-test-postgres', port: Number(process.env.VW_TEST_DB_PORT || 5433) };
 const flowTimeout = 180_000;
 
-// Each server has its own database, and `port` + 1000 serves it with TLS. Only the second has the flags for v2 encryption turned on.
+// Each server has its own database, and `port` + 1000 serves it with TLS. `flags` has those for v2 encryption turned on, and `verify` wants new users to confirm their address.
 const servers = {
   plain: { port: 10898, database: 'vw_web_vault', flags: [] },
   flags: { port: 10897, database: 'vw_web_vault_flags', flags: ['pm-27278-v2-password-registration', 'force-upgrade-v2-encryption'] },
+  verify: { port: 10896, database: 'vw_web_vault_verify', flags: [], settings: 'signups_verify: true' },
 };
 // v1 accounts are registered by the test like an old client does, v2 accounts through the web vault
 const both = ['v1', 'v2'].map((accounts) => ({ server: 'plain', accounts }));
@@ -34,6 +35,7 @@ const flows = {
   emergency: both,
   mail: both,
   pages: [{ server: 'plain', accounts: 'v2' }],
+  signup: [{ server: 'verify', accounts: 'v2' }],
   upgrade: [{ server: 'flags', accounts: 'v1' }],
 };
 
@@ -79,7 +81,7 @@ function webVault() {
 }
 
 async function startServer(name, mailPort, vault) {
-  const { port, database, flags } = servers[name];
+  const { port, database, flags, settings = '' } = servers[name];
   const busy = await fetch(`http://localhost:${port}`).then(
     () => true,
     () => false,
@@ -105,6 +107,7 @@ org_events_enabled: true
 email_2fa: {}
 smtp: { host: 127.0.0.1, port: ${mailPort}, security: off, from_address: vault@test.example, from_name: Vault }
 ${flags.length ? `client_feature_flags: [${flags.join(', ')}]` : ''}
+${settings}
 `,
   );
   const log = fs.openSync(path.join(dir, 'server.log'), 'w');

@@ -153,7 +153,8 @@ pub async fn send_verify_email(address: &str, uuid: Uuid) -> Result<()> {
 
 pub async fn send_register_verify_email(email: &str, token: &str) -> Result<()> {
     let mut query = url::Url::parse("https://query.builder").unwrap();
-    query.query_pairs_mut().append_pair("email", email).append_pair("token", token);
+    // Without `fromEmail` the web vault does not check the token before it asks for a password
+    query.query_pairs_mut().append_pair("email", email).append_pair("token", token).append_pair("fromEmail", "true");
     let query_string = match query.query() {
         Some(q) => q,
         None => err!("Failed to build verify URL query parameters"),

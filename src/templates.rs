@@ -66,6 +66,7 @@ where
     reg!("email/new_device_logged_in", ".html");
     reg!("email/pw_hint_none", ".html");
     reg!("email/pw_hint_some", ".html");
+    reg!("email/register_verify_email", ".html");
     reg!("email/send_2fa_removed_from_org", ".html");
     reg!("email/send_single_org_removed_from_org", ".html");
     reg!("email/send_org_invite", ".html");
@@ -207,4 +208,21 @@ pub fn render_vaultwarden_css() -> Result<String> {
 fn compile_scss(options: &serde_json::Value) -> Result<String> {
     let scss = render_template("scss/vaultwarden.scss", options)?;
     grass_compiler::from_string(scss, &grass_compiler::Options::default().style(grass_compiler::OutputStyle::Compressed)).map_err(Error::internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mail without a registered template only fails once it is sent
+    #[test]
+    fn the_template_of_every_mail_is_registered() {
+        let name = regex::Regex::new(r#""(email/[a-z0-9_]+)""#).unwrap();
+        let names: Vec<_> = name.captures_iter(include_str!("mail.rs")).map(|c| c[1].to_string()).collect();
+        assert!(names.len() > 20, "found only {}", names.len());
+        // A folder without templates of its own, so only the built-in ones count
+        let templates = load_templates(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
+        let missing: Vec<_> = names.iter().flat_map(|name| [name.clone(), format!("{name}.html")]).filter(|name| !templates.has_template(name)).collect();
+        assert!(missing.is_empty(), "not registered: {missing:?}");
+    }
 }
