@@ -40,6 +40,6 @@ WORKDIR /runtime
 COPY --from=builder /build/target/vaultwarden /runtime/vaultwarden
 COPY --from=vault /web-vault /web-vault
 
-RUN apt-get update && apt-get install libssl3t64 ca-certificates -y && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get upgrade -y && apt-get install libssl3t64 ca-certificates -y && rm -rf /var/lib/apt/lists/*
 
 ENTRYPOINT ["/runtime/vaultwarden"]
