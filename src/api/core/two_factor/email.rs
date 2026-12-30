@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     CONFIG,
     api::PasswordData,
-    auth::Headers,
+    auth::{ClientIp, Headers},
     crypto,
     db::{Conn, DB, Event, EventType, TwoFactor, TwoFactorType, User},
     error::MapResult,
@@ -29,7 +29,10 @@ pub struct SendEmailLoginData {
 
 /// User is trying to login and wants to use email 2FA.
 /// Does not require Bearer token
-pub async fn send_email_login(data: Json<SendEmailLoginData>) -> Result<()> {
+pub async fn send_email_login(ip: ClientIp, data: Json<SendEmailLoginData>) -> Result<()> {
+    // The answer tells whether the password is right, just like a login
+    crate::ratelimit::check_limit_login(&ip.ip)?;
+
     let data: SendEmailLoginData = data.0;
     let conn = DB.get().await.ise()?;
 
@@ -265,10 +268,9 @@ impl EmailTokenData {
 
 /// Takes an email address and obscures it by replacing it with asterisks except two characters.
 pub fn obscure_email(email: &str) -> String {
-    let split: Vec<&str> = email.rsplitn(2, '@').collect();
-
-    let mut name = split[1].to_string();
-    let domain = &split[0];
+    let Some((name, domain)) = email.rsplit_once('@') else {
+        return "*".repeat(email.chars().count());
+    };
 
     let name_size = name.chars().count();
 
@@ -276,8 +278,8 @@ pub fn obscure_email(email: &str) -> String {
         1..=3 => "*".repeat(name_size),
         _ => {
             let stars = "*".repeat(name_size - 2);
-            name.truncate(2);
-            format!("{name}{stars}")
+            let visible: String = name.chars().take(2).collect();
+            format!("{visible}{stars}")
         }
     };
 
@@ -306,5 +308,11 @@ mod tests {
 
         // If it's smaller than 3 characters it should only show asterisks.
         assert_eq!(result, "***@example.ext");
+    }
+
+    #[test]
+    fn test_obscure_email_unusual() {
+        assert_eq!(obscure_email("a\u{65e5}\u{672c}\u{8a9e}@example.ext"), "a\u{65e5}**@example.ext");
+        assert_eq!(obscure_email("no-address"), "**********");
     }
 }

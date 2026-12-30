@@ -29,6 +29,8 @@ static JWT_ORG_API_KEY_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|api.organ
 static JWT_REGISTER_VERIFY_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|registerverify", CONFIG.settings.public));
 static JWT_2FA_USER_VERIFICATION_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|2fauserverification", CONFIG.settings.public));
 
+static JWT_2FA_REMEMBER_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|2faremember", CONFIG.settings.public));
+
 static PRIVATE_RSA_KEY: Lazy<EncodingKey> = Lazy::new(|| {
     let key = std::fs::read(CONFIG.private_rsa_key()).unwrap_or_else(|e| panic!("Error loading private RSA Key. \n{e}"));
     EncodingKey::from_rsa_pem(&key).unwrap_or_else(|e| panic!("Error decoding private RSA Key.\n{e}"))
@@ -107,6 +109,10 @@ pub fn decode_register_verify(token: &str) -> Result<RegisterVerifyJwtClaims> {
 
 pub fn decode_2fa_user_verification(token: &str) -> Result<TwoFactorUserVerificationJwtClaims> {
     decode_jwt(token, JWT_2FA_USER_VERIFICATION_ISSUER.to_string())
+}
+
+pub fn decode_2fa_remember(token: &str) -> Result<TwoFactorRememberJwtClaims> {
+    decode_jwt(token, JWT_2FA_REMEMBER_ISSUER.to_string())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -402,6 +408,34 @@ pub fn generate_2fa_user_verification_claims(user_uuid: Uuid, provider: i32) -> 
     }
 }
 
+/// Lets a device skip the second factor for a while, see `Device::refresh_twofactor_remember`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TwoFactorRememberJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject (device uuid)
+    pub sub: Uuid,
+    pub user_uuid: Uuid,
+    // Makes every token a different one
+    pub jti: Uuid,
+}
+
+pub fn generate_2fa_remember_claims(device_uuid: Uuid, user_uuid: Uuid) -> TwoFactorRememberJwtClaims {
+    let time_now = Utc::now();
+    TwoFactorRememberJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: (time_now + Duration::days(30)).timestamp(),
+        iss: JWT_2FA_REMEMBER_ISSUER.to_string(),
+        sub: device_uuid,
+        user_uuid,
+        jti: Uuid::new_v4(),
+    }
+}
+
 //
 // Bearer token authentication
 //
@@ -459,6 +493,10 @@ impl<'a> FromRequestParts<'a> for Headers {
             Some(user) => user,
             None => return Err(Error::unauthorized("user not found")),
         };
+
+        if !user.enabled {
+            return Err(Error::unauthorized("user is disabled"));
+        }
 
         if user.security_stamp != claims.sstamp {
             if let Some(stamp_exception) = user.stamp_exception.as_deref().and_then(|s| serde_json::from_str::<UserStampException>(s).ok()) {

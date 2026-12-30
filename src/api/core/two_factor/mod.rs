@@ -12,7 +12,7 @@ use crate::{
     api::PasswordData,
     auth::{ClientHeaders, Headers, decode_2fa_user_verification, encode_jwt, generate_2fa_user_verification_claims},
     crypto,
-    db::{Conn, DB, EventType, OrgPolicyType, Organization, TwoFactor, TwoFactorType, User, UserOrgType, UserOrganization},
+    db::{Conn, DB, Device, EventType, OrgPolicyType, Organization, TwoFactor, TwoFactorType, User, UserOrgType, UserOrganization},
     events::log_user_event,
     mail,
 };
@@ -102,6 +102,7 @@ impl UserVerify {
 pub async fn disable_twofactor_for_user(user: &User, type_: TwoFactorType, device_type: i32, ip: IpAddr, conn: &mut Conn) -> Result<()> {
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(conn, user.uuid, type_).await? {
         twofactor.delete(conn).await?;
+        Device::clear_twofactor_remember_by_user(conn, user.uuid).await?;
         log_user_event(EventType::UserDisabled2fa, user.uuid, device_type, Utc::now(), ip, conn).await?;
     }
 
@@ -192,6 +193,8 @@ pub struct RecoverTwoFactor {
 }
 
 pub async fn recover(client_headers: ClientHeaders, data: Json<RecoverTwoFactor>) -> Result<Json<Value>> {
+    crate::ratelimit::check_limit_login(&client_headers.ip.ip)?;
+
     let data: RecoverTwoFactor = data.0;
     let mut conn = DB.get().await.ise()?;
 
@@ -211,15 +214,23 @@ pub async fn recover(client_headers: ClientHeaders, data: Json<RecoverTwoFactor>
         err!("Recovery code is incorrect. Try again.")
     }
 
-    // Remove all twofactors from the user
-    TwoFactor::delete_all_by_user(&conn, user.uuid).await?;
+    remove_twofactors_by_recovery(&mut user, &conn).await?;
 
     log_user_event(EventType::UserRecovered2fa, user.uuid, client_headers.device_type, Utc::now(), client_headers.ip.ip, &mut conn).await?;
 
+    Ok(Json(Value::Object(serde_json::Map::new())))
+}
+
+/// Turns two-step login off for a user who proved to have the recovery code.
+pub async fn remove_twofactors_by_recovery(user: &mut User, conn: &Conn) -> Result<()> {
+    TwoFactor::delete_all_by_user(conn, user.uuid).await?;
+
+    // No device may keep skipping a second factor that is set up later
+    Device::clear_twofactor_remember_by_user(conn, user.uuid).await?;
+
     // Remove the recovery code, not needed without twofactors
     user.totp_recover = None;
-    user.save(&conn).await?;
-    Ok(Json(Value::Object(serde_json::Map::new())))
+    user.save(conn).await
 }
 
 pub async fn _generate_recover_code(user: &mut User, conn: &Conn) -> Result<()> {

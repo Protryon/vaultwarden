@@ -148,6 +148,12 @@ impl AuthRequest {
         Ok(conn.query_opt(r"SELECT * FROM auth_requests WHERE uuid = $1 AND user_uuid = $2", &[&uuid, &user_uuid]).await.ise()?.map(Into::into))
     }
 
+    /// Marks an approved request as used for a login. Returns `false` if it already was.
+    pub async fn set_authentication_date(conn: &Conn, uuid: Uuid) -> Result<bool> {
+        let sql = r"UPDATE auth_requests SET authentication_date = $2 WHERE uuid = $1 AND approved AND authentication_date IS NULL";
+        Ok(conn.execute(sql, &[&uuid, &Utc::now()]).await.ise()? == 1)
+    }
+
     pub async fn find_by_user(conn: &Conn, user_uuid: Uuid) -> Result<Vec<Self>> {
         Ok(conn.query(r"SELECT * FROM auth_requests WHERE user_uuid = $1", &[&user_uuid]).await.ise()?.into_iter().map(Into::into).collect())
     }

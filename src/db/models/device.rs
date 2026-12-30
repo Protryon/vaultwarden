@@ -4,7 +4,9 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::{
-    CONFIG, crypto,
+    CONFIG,
+    auth::{decode_2fa_remember, encode_jwt, generate_2fa_remember_claims},
+    crypto,
     db::{Conn, UserOrgType},
 };
 
@@ -64,11 +66,16 @@ impl Device {
     }
 
     pub fn refresh_twofactor_remember(&mut self) -> String {
-        use data_encoding::BASE64;
-        let twofactor_remember = crypto::encode_random_bytes::<180>(BASE64);
+        let twofactor_remember = encode_jwt(&generate_2fa_remember_claims(self.uuid, self.user_uuid));
         self.twofactor_remember = Some(twofactor_remember.clone());
 
         twofactor_remember
+    }
+
+    /// Whether `token` is the one that this device was given last, and hasn't expired.
+    pub fn check_twofactor_remember(&self, token: &str) -> bool {
+        self.twofactor_remember.as_ref().is_some_and(|stored| crypto::ct_eq(stored, token))
+            && decode_2fa_remember(token).is_ok_and(|claims| claims.sub == self.uuid && claims.user_uuid == self.user_uuid)
     }
 
     pub fn delete_twofactor_remember(&mut self) {
@@ -96,7 +103,7 @@ impl Device {
         let orgmanager: Vec<_> = orgs.iter().filter(|o| o.atype == UserOrgType::Manager).map(|o| o.organization_uuid).collect();
 
         // Create the JWT claims struct, to send to the client
-        use crate::auth::{DEFAULT_VALIDITY, JWT_LOGIN_ISSUER, LoginJwtClaims, encode_jwt};
+        use crate::auth::{DEFAULT_VALIDITY, JWT_LOGIN_ISSUER, LoginJwtClaims};
         let claims = LoginJwtClaims {
             nbf: time_now.timestamp(),
             exp: (time_now + *DEFAULT_VALIDITY).timestamp(),
@@ -188,11 +195,13 @@ impl Device {
     }
 
     /// Rotate the refresh-token of every device belonging to a user.
-    /// Called when a security-stamp is reset so that old refresh-tokens can no longer be used.
+    /// Called when a security-stamp is reset so that old refresh-tokens can no longer be used, and no
+    /// device skips the second factor anymore.
     /// Each device needs a unique token, so a single UPDATE with one value cannot be used.
     pub async fn rotate_refresh_tokens_by_user(conn: &Conn, user_uuid: Uuid) -> Result<()> {
         for mut device in Self::find_by_user(conn, user_uuid).await? {
             device.refresh_token = Device::generate_refresh_token();
+            device.twofactor_remember = None;
             device.save(conn).await?;
         }
         Ok(())

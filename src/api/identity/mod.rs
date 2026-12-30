@@ -91,6 +91,7 @@ async fn login(client_header: ClientHeaders, data: Form<ConnectData>) -> Result<
         "authorization_code" => {
             check_is_some(&data.client_id, "client_id cannot be blank")?;
             check_is_some(&data.code, "code cannot be blank")?;
+            check_is_some(&data.scope, "scope cannot be blank")?;
 
             check_is_some(&data.device_identifier, "device_identifier cannot be blank")?;
             check_is_some(&data.device_name, "device_name cannot be blank")?;
@@ -197,7 +198,10 @@ async fn refresh_login(data: ConnectData, conn: &Conn) -> Result<Json<Value>> {
     let scope_vec = vec!["api".into(), "offline_access".into()];
 
     // Common
-    let user = User::get(conn, device.user_uuid).await?.unwrap();
+    let user = User::get(conn, device.user_uuid).await?.filter(|u| u.enabled);
+    let Some(user) = user else {
+        return Err(oauth_error("invalid_grant", "The refresh token is invalid or has expired"));
+    };
     let orgs = UserOrganization::find_by_user_with_status(conn, user.uuid, UserOrgStatus::Confirmed).await?;
     let (access_token, expires_in) = device.refresh_tokens(&user, orgs, scope_vec);
     device.save(conn).await?;
@@ -307,7 +311,7 @@ async fn authorization_login(data: ConnectData, user_uuid: &mut Option<Uuid>, co
 
     let (mut device, new_device) = get_device(&data, conn, &user).await?;
 
-    let twofactor_token = twofactor_auth(user.uuid, &data, &mut device, ip, conn).await?;
+    let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
     // Bind the SSO identity only once the login (including 2FA) has succeeded.
     if link_identity {
@@ -497,6 +501,7 @@ async fn password_login(data: ConnectData, user_uuid: &mut Option<Uuid>, conn: &
 
         if auth_request.user_uuid != user.uuid
             || !auth_request.approved.unwrap_or(false)
+            || auth_request.authentication_date.is_some()
             || request_expired
             || ip.ip.to_string() != auth_request.request_ip
             || !auth_request.check_access_code(password)
@@ -555,7 +560,7 @@ async fn password_login(data: ConnectData, user_uuid: &mut Option<Uuid>, conn: &
 
     let (mut device, new_device) = get_device(&data, conn, &user).await?;
 
-    let twofactor_token = twofactor_auth(user.uuid, &data, &mut device, ip, conn).await?;
+    let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
     if CONFIG.mail_enabled()
         && new_device
@@ -567,6 +572,13 @@ async fn password_login(data: ConnectData, user_uuid: &mut Option<Uuid>, conn: &
             Event::new(EventType::UserFailedLogIn, None).with_user_uuid(user.uuid).save(conn).await?;
             err!("Could not send login notification email. Please contact your administrator.")
         }
+    }
+
+    // An approval is good for one login. Only now, as the client repeats the request with its second factor.
+    if let Some(auth_request_uuid) = data.auth_request
+        && !AuthRequest::set_authentication_date(conn, auth_request_uuid).await?
+    {
+        err!("Username or access code is incorrect. Try again", format!("IP: {}. Username: {}.", ip.ip, username))
     }
 
     // Common
@@ -719,7 +731,8 @@ async fn get_device(data: &ConnectData, conn: &Conn, user: &User) -> Result<(Dev
     Ok((device, new_device))
 }
 
-async fn twofactor_auth(user_uuid: Uuid, data: &ConnectData, device: &mut Device, ip: &ClientIp, conn: &Conn) -> Result<Option<String>> {
+async fn twofactor_auth(user: &mut User, data: &ConnectData, device: &mut Device, ip: &ClientIp, conn: &Conn) -> Result<Option<String>> {
+    let user_uuid = user.uuid;
     let twofactors = TwoFactor::find_by_user_official(conn, user_uuid).await?;
 
     // No twofactor token if twofactor is disabled
@@ -740,32 +753,37 @@ async fn twofactor_auth(user_uuid: Uuid, data: &ConnectData, device: &mut Device
     let selected_twofactor = twofactors.into_iter().find(|tf| tf.atype == selected_id && tf.enabled);
 
     use crate::api::core::two_factor as _tf;
-    use crate::crypto::ct_eq;
 
-    let selected_data = selected_data(selected_twofactor)?;
+    // Only for the providers that are set up: "remember" and the recovery code have no data of their own
+    let selected_data = selected_data(selected_twofactor);
     let mut remember = data.two_factor_remember.unwrap_or(0);
 
     match selected_id {
-        TwoFactorType::Authenticator => _tf::authenticator::validate_totp_code_str(user_uuid, twofactor_code, selected_data, ip.ip, conn).await?,
+        TwoFactorType::Authenticator => _tf::authenticator::validate_totp_code_str(user_uuid, twofactor_code, selected_data?, ip.ip, conn).await?,
         TwoFactorType::Webauthn => _tf::webauthn::validate_webauthn_login(user_uuid, twofactor_code, conn).await?,
-        TwoFactorType::YubiKey => _tf::yubikey::validate_yubikey_login(twofactor_code, selected_data).await?,
+        TwoFactorType::YubiKey => _tf::yubikey::validate_yubikey_login(twofactor_code, selected_data?).await?,
         TwoFactorType::Duo => {
-            let email = data.username.as_ref().unwrap().trim();
             let client_id = data.client_id.as_deref().unwrap_or("web");
             let device_identifier = data.device_identifier.unwrap_or_default();
-            _tf::duo_oidc::validate_duo_login(conn, user_uuid, email, twofactor_code, client_id, device_identifier).await?
+            _tf::duo_oidc::validate_duo_login(conn, user_uuid, &user.email, twofactor_code, client_id, device_identifier).await?
         }
-        TwoFactorType::Email => _tf::email::validate_email_code_str(user_uuid, twofactor_code, selected_data).await?,
+        TwoFactorType::Email => _tf::email::validate_email_code_str(user_uuid, twofactor_code, selected_data?).await?,
 
         TwoFactorType::Remember => {
-            match device.twofactor_remember {
-                Some(ref code) if !CONFIG.advanced.disable_2fa_remember && ct_eq(code, twofactor_code) => {
-                    remember = 1; // Make sure we also return the token here, otherwise it will only remember the first time
-                }
-                _ => {
-                    err_json!(json_err_twofactor(&twofactor_ids, user_uuid, data, conn).await?, "2FA Remember token not provided")
-                }
+            if CONFIG.advanced.disable_2fa_remember || !device.check_twofactor_remember(twofactor_code) {
+                // Expired or revoked, so the client has to ask for the second factor again
+                err_json!(json_err_twofactor(&twofactor_ids, user_uuid, data, conn).await?, "2FA Remember token not provided")
             }
+            remember = 1; // Make sure we also return the token here, otherwise it will only remember the first time
+        }
+        TwoFactorType::RecoveryCode => {
+            if !user.check_valid_recovery_code(twofactor_code) {
+                Event::new(EventType::UserFailedLogIn2fa, None).with_user_uuid(user_uuid).save(conn).await?;
+                err!("Two-step token is invalid. Try again.")
+            }
+            _tf::remove_twofactors_by_recovery(user, conn).await?;
+            Event::new(EventType::UserRecovered2fa, None).with_user_uuid(user_uuid).save(conn).await?;
+            remember = 0;
         }
         _ => {
             Event::new(EventType::UserFailedLogIn2fa, None).with_user_uuid(user_uuid).save(conn).await?;
