@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axol::{ErrorExt, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -112,6 +114,16 @@ impl TwoFactor {
         // Webauthn (7) without a key is off. Removing the last key used to leave that behind, which locked the user out.
         let sql = r"SELECT * FROM twofactor WHERE user_uuid = $1 AND atype < 1000 AND NOT (atype = 7 AND data = '[]')";
         Ok(conn.query(sql, &[&user_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
+    }
+
+    /// The members of an organization for whom [`Self::find_by_user_official`] finds something
+    pub async fn find_users_by_organization(conn: &Conn, organization_uuid: Uuid) -> Result<HashSet<Uuid>> {
+        let sql = r"
+            SELECT DISTINCT tf.user_uuid
+            FROM twofactor tf
+            INNER JOIN user_organizations uo ON uo.user_uuid = tf.user_uuid
+            WHERE uo.organization_uuid = $1 AND tf.atype < 1000 AND NOT (tf.atype = 7 AND tf.data = '[]')";
+        Ok(conn.query(sql, &[&organization_uuid]).await.ise()?.into_iter().map(|x| x.get(0)).collect())
     }
 
     pub async fn find_by_user_and_type(conn: &Conn, user_uuid: Uuid, atype: TwoFactorType) -> Result<Option<Self>> {

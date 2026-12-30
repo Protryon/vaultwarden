@@ -541,6 +541,11 @@ impl User {
         Ok(conn.query_opt(r"SELECT * FROM users WHERE uuid = $1", &[&uuid]).await.ise()?.map(Into::into))
     }
 
+    pub async fn find_by_organization(conn: &Conn, organization_uuid: Uuid) -> Result<Vec<Self>> {
+        let sql = r"SELECT u.* FROM users u INNER JOIN user_organizations uo ON uo.user_uuid = u.uuid WHERE uo.organization_uuid = $1";
+        Ok(conn.query(sql, &[&organization_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
+    }
+
     pub async fn find_by_email(conn: &Conn, email: &str) -> Result<Option<Self>> {
         Ok(conn.query_opt(r"SELECT * FROM users WHERE email = $1", &[&email]).await.ise()?.map(Into::into))
     }

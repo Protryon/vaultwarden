@@ -242,6 +242,11 @@ impl CollectionGroup {
         Ok(())
     }
 
+    pub async fn find_by_organization(conn: &Conn, organization_uuid: Uuid) -> Result<Vec<Self>> {
+        let sql = r"SELECT cg.* FROM collection_groups cg INNER JOIN collections co ON co.uuid = cg.collection_uuid WHERE co.organization_uuid = $1";
+        Ok(conn.query(sql, &[&organization_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
+    }
+
     pub async fn find_by_group(conn: &Conn, group_uuid: Uuid) -> Result<Vec<Self>> {
         Ok(conn.query(r"SELECT * FROM collection_groups WHERE group_uuid = $1", &[&group_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
     }
@@ -273,6 +278,11 @@ impl GroupUser {
         .ise()?;
         User::flag_revision_for(conn, self.user_uuid).await.ise()?;
         Ok(())
+    }
+
+    pub async fn find_by_organization(conn: &Conn, organization_uuid: Uuid) -> Result<Vec<Self>> {
+        let sql = r"SELECT gu.* FROM group_users gu INNER JOIN groups g ON g.uuid = gu.group_uuid WHERE g.organization_uuid = $1";
+        Ok(conn.query(sql, &[&organization_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
     }
 
     pub async fn find_by_group(conn: &Conn, group_uuid: Uuid) -> Result<Vec<Self>> {

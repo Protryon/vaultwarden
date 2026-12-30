@@ -237,10 +237,10 @@ pub async fn delete_file(path: &Path) -> IOResult<()> {
     res
 }
 
-pub fn get_display_size(size: i32) -> String {
+pub fn get_display_size(size: i64) -> String {
     const UNITS: [&str; 6] = ["bytes", "KB", "MB", "GB", "TB", "PB"];
 
-    let mut size: f64 = size.into();
+    let mut size = size as f64;
     let mut unit_counter = 0;
 
     loop {
@@ -392,6 +392,13 @@ use serde::{
 use serde_json::{self, Value};
 
 pub type JsonMap = serde_json::Map<String, Value>;
+
+/// The response for a list. Moves `data` in, while `json!` would copy all of it.
+pub fn json_list(data: Vec<Value>) -> Value {
+    let mut list = serde_json::json!({ "object": "list", "continuationToken": null });
+    list["data"] = Value::Array(data);
+    list
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct LowerCase<T: DeserializeOwned> {

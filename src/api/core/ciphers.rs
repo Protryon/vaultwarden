@@ -19,7 +19,7 @@ use crate::{
         OrgPolicyType, OrganizationPolicy, RepromptType, UserOrgType, UserOrganization, is_blob_encrypted,
     },
     events::log_event,
-    util::{AutoTxn, deserialize_blank_as_none},
+    util::{AutoTxn, deserialize_blank_as_none, json_list},
 };
 
 use super::{GlobalDomainQuery, folders::FolderData};
@@ -102,7 +102,7 @@ pub async fn sync(Query(data): Query<SyncData>, headers: Headers) -> Result<Json
     let conn = DB.get().await.ise()?;
     let user_json = headers.user.to_json(&conn).await?;
 
-    let ciphers_json = FullCipher::find_by_user(&conn, headers.user.uuid).await?.iter().map(|x| x.to_json(true)).collect::<Vec<_>>();
+    let ciphers_json: Vec<Value> = FullCipher::find_by_user(&conn, headers.user.uuid).await?.iter().map(|x| x.to_json(true)).collect();
 
     let collections_json =
         CollectionWithAccess::find_by_user(&conn, headers.user.uuid).await?.iter().map(CollectionWithAccess::to_json_details).collect::<Vec<_>>();
@@ -152,30 +152,28 @@ pub async fn sync(Query(data): Query<SyncData>, headers: Headers) -> Result<Json
         .0
     };
 
-    Ok(Json(json!({
+    let mut sync = json!({
         "profile": user_json,
-        "folders": folders_json,
-        "collections": collections_json,
         "policies": policies_json,
-        "ciphers": ciphers_json,
         "domains": domains_json,
         "sends": sends_json,
         "userDecryption": user_decryption,
         "unofficialServer": true,
         "object": "sync"
-    })))
+    });
+    // Moved in, as `json!` copies what it is given: that took longer than building a large vault
+    sync["ciphers"] = Value::Array(ciphers_json);
+    sync["collections"] = Value::Array(collections_json);
+    sync["folders"] = Value::Array(folders_json);
+    Ok(Json(sync))
 }
 
 pub async fn get_ciphers(headers: Headers) -> Result<Json<Value>> {
     let conn = DB.get().await.ise()?;
 
-    let ciphers_json = FullCipher::find_by_user(&conn, headers.user.uuid).await?.iter().map(|x| x.to_json(true)).collect::<Vec<_>>();
+    let ciphers_json = FullCipher::find_by_user(&conn, headers.user.uuid).await?.iter().map(|x| x.to_json(true)).collect();
 
-    Ok(Json(json!({
-      "data": ciphers_json,
-      "object": "list",
-      "continuationToken": null
-    })))
+    Ok(Json(json_list(ciphers_json)))
 }
 
 pub async fn get_cipher(Path(uuid): Path<Uuid>, headers: Headers) -> Result<Json<Value>> {
@@ -2078,6 +2076,34 @@ mod tests {
         client.delete(&format!("/api/ciphers/{id}/attachment/{attachment_id}")).await.assert_ok();
         let after = client.get(&format!("/api/ciphers/{id}/attachment/{attachment_id}")).await;
         assert!(after.status >= 400, "attachment should be gone, got {}: {}", after.status, after.body);
+    }
+
+    /// More than one attachment used to break every sync
+    #[tokio::test]
+    async fn sync_with_several_attachments() {
+        let client = TestClient::register_and_login().await;
+        let mut expected = Vec::new();
+        for (name, count) in [("2.none|mac", 0), ("2.one|mac", 1), ("2.two|mac", 2)] {
+            let id = client.create_login_cipher(name).await["id"].as_str().unwrap().to_string();
+            for i in 0..count {
+                let data = format!("file {i}");
+                let parts = [("key", None, &b"2.attkey|mac"[..]), ("data", Some("2.file|mac"), data.as_bytes())];
+                client.post_multipart(&format!("/api/ciphers/{id}/attachment"), &parts).await.assert_ok();
+            }
+            expected.push((name.to_string(), count));
+        }
+        for (path, key) in [("/api/sync", "ciphers"), ("/api/ciphers", "data")] {
+            let response = client.get(path).await;
+            response.assert_ok();
+            let items: Vec<_> = response.json()[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| (c["name"].as_str().unwrap().to_string(), c["attachments"].as_array().map_or(0, Vec::len)))
+                .collect();
+            // Oldest first
+            assert_eq!(items, expected, "{path}");
+        }
     }
 
     #[tokio::test]

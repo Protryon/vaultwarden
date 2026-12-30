@@ -91,7 +91,7 @@ change — re-anchor before acting.
   ownership of items, clients send a name for it (`defaultUserCollectionName`), which we ignore. Members
   have to pick one of the shared collections. **dani: yes**.
 - **[LOW] O7 — Public/directory-connector API largely unimplemented.** Only `ldap_import`
-  exists; no public members/groups/collections/policies CRUD. Ours:
+  exists, which doesn't put members that had an account before into groups (the external id is on the user); no public members/groups/collections/policies CRUD. Ours:
   [public.rs](src/api/core/public.rs). **dani: partial** (dani implements the full public API).
 - **[LOW] O9 — Profile-org object gaps.** Omits `userIsClaimedByOrganization`,
   `isAdminInitiated`; sets `useCustomPermissions:false`; uses single

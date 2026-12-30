@@ -34,7 +34,7 @@ These change how nearly every file works, so keep them in mind before porting an
 - **Configuration:** environment variables → a single **`config.yaml`** (see `config.rs`).
 - **Authorization via SQL views:** access control for collections and ciphers is computed
   in the database through the `user_collection_auth` and `user_cipher_auth` views
-  (`migrations/V1__init.sql`), not in Rust. Queries join against these views to determine
+  (latest version: `migrations/V16__faster_auth_views.sql`), not in Rust. Queries join against these views to determine
   `read_only` / `hide_passwords`.
 - **`UserOrganization` is no longer a first-class entity** — a user's membership in an org
   is the compound primary key `(user_uuid, organization_uuid)` in `user_organizations`.
@@ -98,6 +98,9 @@ but new work should add harness tests where it can. Full walkthrough and example
 **Browser tests:** [`testing/browser/`](testing/browser/README.md) drives the real web vault with Playwright
 (`cargo build && cd testing/browser && npm test [flow]`). Run them after changing anything the web vault
 calls, and before a release: the harness can't tell when a client rejects a response.
+
+**Benchmark:** `cargo build --release && node testing/bench.mjs` times sync and the admin console on a server with much data.
+Run it after changing the authorization views or a query of either.
 
 CI (`.github/workflows/ci.yml`) runs the harness on Postgres and CockroachDB, the browser tests, clippy with
 warnings as errors, rustfmt and `cargo audit`. Its Rust version has to match the `Dockerfile`.

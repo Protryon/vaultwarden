@@ -313,7 +313,7 @@ async fn post_send_file(conn: AutoTxn, headers: Headers, data: Multipart) -> Res
     if let Some(o) = send.data.as_object_mut() {
         o.insert(String::from("id"), Value::String(file_id.to_string()));
         o.insert(String::from("size"), Value::Number(size.into()));
-        o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(size as i32)));
+        o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(size as i64)));
     }
 
     send.save(&conn).await?;
@@ -362,7 +362,7 @@ async fn post_send_file_v2(headers: Headers, data: Json<SendData>) -> Result<Jso
     if let Some(o) = send.data.as_object_mut() {
         o.insert(String::from("id"), Value::String(file_id.to_string()));
         o.insert(String::from("size"), Value::Number(file_length.unwrap().into()));
-        o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length.unwrap())));
+        o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length.unwrap().into())));
     }
     send.save(&conn).await?;
 

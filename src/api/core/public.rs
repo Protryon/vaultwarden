@@ -30,7 +30,7 @@ struct OrgImportUserData {
 }
 
 #[derive(Deserialize)]
-#[allow(non_snake_case)]
+#[serde(rename_all = "camelCase")]
 pub struct OrgImportData {
     groups: Vec<OrgImportGroupData>,
     members: Vec<OrgImportUserData>,
@@ -47,8 +47,10 @@ pub async fn ldap_import(conn: AutoTxn, token: PublicToken, data: Json<OrgImport
 
     for user_data in &data.members {
         if user_data.deleted {
-            // If user is marked for deletion and it exists, revoke it
-            if let Some(mut user_org) = UserOrganization::find_by_email_and_organization(&conn, &user_data.email, org_id).await? {
+            // If user is marked for deletion and it exists, revoke it. Owners stay, whatever the directory says.
+            if let Some(mut user_org) = UserOrganization::find_by_email_and_organization(&conn, &user_data.email, org_id).await?
+                && user_org.atype != UserOrgType::Owner
+            {
                 user_org.revoke();
                 user_org.save(&conn).await?;
             }
@@ -61,7 +63,7 @@ pub async fn ldap_import(conn: AutoTxn, token: PublicToken, data: Json<OrgImport
             }
         } else {
             // If user is not part of the organization
-            let user = match User::find_by_email(&conn, &user_data.email).await? {
+            let user = match User::find_by_email(&conn, &user_data.email.to_lowercase()).await? {
                 Some(user) => user, // exists in vaultwarden
                 None => {
                     // doesn't exist in vaultwarden
@@ -137,17 +139,14 @@ pub async fn ldap_import(conn: AutoTxn, token: PublicToken, data: Json<OrgImport
             if sync_members.contains(&user_external_id) {
                 continue;
             }
-            if user_org.atype == UserOrgType::Owner && user_org.status == UserOrgStatus::Confirmed {
-                // Removing owner, check that there is at least one other confirmed owner
-                if UserOrganization::count_confirmed_by_org_and_type(&conn, org_id, UserOrgType::Owner).await? <= 1 {
-                    warn!("Can't delete the last owner");
-                    continue;
-                }
+            if user_org.atype == UserOrgType::Owner {
+                continue;
             }
             user_org.delete(&conn).await?;
         }
     }
 
+    conn.commit().await?;
     Ok(())
 }
 
@@ -170,13 +169,6 @@ impl<'a> FromRequestParts<'a> for PublicToken {
         if time_now > claims.exp {
             err!("Token expired");
         }
-        // Check if claims.iss is host|claims.scope[0]
-
-        let complete_host = format!("{}|{}", CONFIG.settings.public.host_str().unwrap(), claims.scope[0]);
-        if complete_host != claims.iss {
-            err!("Token not issued by this server");
-        }
-
         // Check if claims.sub is org_api_key.uuid
         // Check if claims.client_sub is org_api_key.org_uuid
         let conn = DB.get().await.ise()?;
@@ -196,5 +188,81 @@ impl<'a> FromRequestParts<'a> for PublicToken {
         }
 
         Ok(PublicToken(claims.client_sub))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::test_harness::TestClient;
+
+    /// A client with the token that the directory connector gets for the organization
+    async fn connector(owner: &TestClient, org_id: &str) -> TestClient {
+        let password = json!({ "masterPasswordHash": owner.master_password_hash });
+        let key = owner.post(&format!("/api/organizations/{org_id}/api-key"), password).await;
+        key.assert_ok();
+        let (id, key) = (format!("organization.{org_id}"), key.json()["apiKey"].as_str().unwrap().to_string());
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("client_id", id.as_str()),
+            ("client_secret", key.as_str()),
+            ("scope", "api.organization"),
+            ("device_identifier", owner.device_id.as_str()),
+            ("device_name", "connector"),
+            ("device_type", "20"),
+        ];
+        let mut client = TestClient::new().await;
+        let login = client.post_form("/identity/connect/token", &form).await;
+        login.assert_ok();
+        client.token = Some(login.json()["access_token"].as_str().unwrap().to_string());
+        client
+    }
+
+    async fn members(owner: &TestClient, org_id: &str) -> Vec<Value> {
+        owner.get(&format!("/api/organizations/{org_id}/users?includeGroups=true")).await.json()["data"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn directory_import() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Directory").await["id"].as_str().unwrap().to_string();
+        let connector = connector(&owner, &org_id).await;
+        let path = "/api/public/organization/import";
+
+        // An address without an account, and one with, written differently
+        let new_email = format!("new-{}", member.email);
+        let new = json!({ "email": new_email, "externalId": format!("new-{org_id}"), "deleted": false });
+        let known = json!({ "email": member.email.to_uppercase(), "externalId": format!("known-{org_id}"), "deleted": false });
+        let group = json!({ "name": "Staff", "externalId": format!("staff-{org_id}"), "memberExternalIds": [format!("new-{org_id}")] });
+        let body = json!({ "groups": [group], "members": [new, known], "overwriteExisting": false, "largeImport": false });
+        for _ in 0..2 {
+            connector.post(path, body.clone()).await.assert_ok();
+            assert_eq!(members(&owner, &org_id).await.len(), 3);
+        }
+
+        // Removed in the directory: revoked, but never an owner
+        let deleted = |email: &str| json!({ "email": email, "externalId": "x", "deleted": true });
+        let body = json!({ "groups": [], "members": [deleted(&member.email), deleted(&owner.email)], "overwriteExisting": false });
+        connector.post(path, body).await.assert_ok();
+        let all = members(&owner, &org_id).await;
+        let status = |email: &str| all.iter().find(|m| m["email"] == email).unwrap()["status"].clone();
+        assert_eq!((status(&member.email), status(&owner.email)), (json!(-1), json!(2)));
+
+        // Whoever isn't in the directory anymore goes, if they came from there
+        let body = json!({ "groups": [], "members": [], "overwriteExisting": true });
+        connector.post(path, body).await.assert_ok();
+        let all = members(&owner, &org_id).await;
+        assert!(!all.iter().any(|m| m["email"] == new_email), "{all:?}");
+        assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn needs_the_token_of_an_organization() {
+        let user = TestClient::register_and_login().await;
+        let body = json!({ "groups": [], "members": [], "overwriteExisting": true });
+        assert!((400..500).contains(&user.post("/api/public/organization/import", body.clone()).await.status));
+        TestClient::new().await.post("/api/public/organization/import", body).await.assert_status(401);
     }
 }

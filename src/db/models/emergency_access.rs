@@ -272,7 +272,7 @@ impl EmergencyAccess {
 
     pub async fn find_invited_by_grantee_email(conn: &Conn, grantee_email: &str) -> Result<Option<Self>> {
         Ok(conn
-            .query_opt(r"SELECT * FROM emergency_access WHERE email = $1 AND status = $2", &[&grantee_email, &(EmergencyAccessStatus::Invited as i32)])
+            .query_opt(r"SELECT * FROM emergency_access WHERE email = $1 AND status = $2 LIMIT 1", &[&grantee_email, &(EmergencyAccessStatus::Invited as i32)])
             .await
             .ise()?
             .map(Into::into))

@@ -61,7 +61,7 @@ impl Attachment {
             "url": self.get_url(),
             "fileName": self.file_name,
             "size": self.file_size.to_string(),
-            "sizeName": crate::util::get_display_size(self.file_size),
+            "sizeName": crate::util::get_display_size(self.file_size.into()),
             "key": self.akey,
             "object": "attachment"
         })
@@ -144,19 +144,12 @@ impl Attachment {
             .map(Into::into))
     }
 
-    pub async fn find_by_user(conn: &Conn, user_uuid: Uuid) -> Result<Vec<Self>> {
-        Ok(conn
-            .query_opt(
-                r"
-            SELECT a.* FROM attachments a
-            INNER JOIN user_cipher_auth uca ON uca.cipher_uuid = a.cipher_uuid AND uca.user_uuid = $1",
-                &[&user_uuid],
-            )
-            .await
-            .ise()?
-            .into_iter()
-            .map(|x| x.into())
-            .collect())
+    pub async fn find_by_ciphers(conn: &Conn, cipher_uuids: &[Uuid]) -> Result<Vec<Self>> {
+        if cipher_uuids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = r"SELECT * FROM attachments WHERE cipher_uuid = ANY($1)";
+        Ok(conn.query(sql, &[&cipher_uuids]).await.ise()?.into_iter().map(|x| x.into()).collect())
     }
 
     pub async fn find_by_cipher(conn: &Conn, cipher_uuid: Uuid) -> Result<Vec<Self>> {
@@ -167,7 +160,7 @@ impl Attachment {
         let row = conn
             .query_one(
                 r"
-            SELECT coalesce(sum(a.file_size), 0), coalesce(count(a.uuid), 0)
+            SELECT coalesce(sum(a.file_size), 0)::INT8, coalesce(count(a.uuid), 0)
             FROM attachments a
             INNER JOIN ciphers c ON c.uuid = a.cipher_uuid
             WHERE c.user_uuid = $1
@@ -183,7 +176,7 @@ impl Attachment {
         let row = conn
             .query_one(
                 r"
-            SELECT coalesce(sum(a.file_size), 0), coalesce(count(a.uuid), 0)
+            SELECT coalesce(sum(a.file_size), 0)::INT8, coalesce(count(a.uuid), 0)
             FROM attachments a
             INNER JOIN ciphers c ON c.uuid = a.cipher_uuid
             WHERE c.organization_uuid = $1

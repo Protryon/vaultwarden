@@ -129,6 +129,19 @@ variable name in tests.
 
 [`browser/`](browser/README.md) runs the real web vault against the server.
 
+## Benchmark
+
+[`bench.mjs`](bench.mjs) measures how long clients wait on a server with 80,000 items. Run it before and after
+changing the authorization views, or a query of sync or of the admin console:
+
+```bash
+cargo build --release && node testing/bench.mjs
+SERVER=path/to/other/build node testing/bench.mjs
+```
+
+Times depend on the machine, so compare two builds on the same one. A small account has to stay fast: when it
+gets slower with the data of others, a query doesn't use an index.
+
 ## CI
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs all of this, clippy, rustfmt and `cargo audit`

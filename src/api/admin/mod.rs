@@ -476,7 +476,7 @@ async fn users_overview(_token: AdminToken) -> Result<Html<String>> {
         let mut usr = u.to_json(&conn).await?;
         usr["cipher_count"] = json!(Cipher::count_owned_by_user(&conn, u.uuid).await?);
         usr["attachment_count"] = json!(count);
-        usr["attachment_size"] = json!(get_display_size(size as i32));
+        usr["attachment_size"] = json!(get_display_size(size));
         usr["user_enabled"] = json!(u.enabled);
         usr["created_at"] = json!(format_naive_datetime_local(u.created_at, DT_FMT));
         usr["last_active"] = match u.last_active(&conn).await? {
@@ -670,7 +670,7 @@ async fn organizations_overview(_token: AdminToken) -> Result<Html<String>> {
         org["group_count"] = json!(Group::count_by_org(&conn, o.uuid).await?);
         org["event_count"] = json!(Event::count_by_organization(&conn, o.uuid).await?);
         org["attachment_count"] = json!(count);
-        org["attachment_size"] = json!(get_display_size(size as i32));
+        org["attachment_size"] = json!(get_display_size(size));
         organizations_json.push(org);
     }
 
@@ -1071,7 +1071,8 @@ mod tests {
         assert!(settings.contains("Email token size"));
         assert!(admin.get("/users/overview").await.contains(&user.email));
         assert!(admin.get("/organizations/overview").await.contains(&org));
-        assert!(admin.get("/diagnostics").await.contains("PostgreSQL"));
+        let diagnostics = admin.get("/diagnostics").await;
+        assert!(["PostgreSQL", "CockroachDB"].iter().any(|database| diagnostics.contains(database)));
         admin.get("/diagnostics/config").await;
     }
 

@@ -183,87 +183,60 @@ pub struct AccessRestrictions {
 }
 
 impl FullCipher {
-    fn join(attachments: Vec<Attachment>, ciphers: Vec<Row>) -> Vec<Self> {
-        let mut out_attachments: HashMap<Uuid, Vec<Attachment>> = HashMap::new();
-        for attachment in attachments {
-            out_attachments.entry(attachment.cipher_uuid).or_default().push(attachment);
-        }
-
-        ciphers
+    async fn from_rows(conn: &Conn, rows: Vec<Row>) -> Result<Vec<Self>> {
+        let mut ciphers: Vec<Self> = rows
             .into_iter()
-            .map(|row| {
-                let cipher: Cipher = RowSlice::new(&row).slice_from(6..).into();
-                // double NULL for CDB support
-                let collection_uuids: Vec<Uuid> = row.get::<_, Option<Vec<Option<Uuid>>>>(4).unwrap_or_default().into_iter().flatten().collect();
-                Self {
-                    attachments: out_attachments.remove(&cipher.uuid).unwrap_or_default(),
-                    cipher,
-                    access: AccessRestrictions {
-                        read_only: row.get(0),
-                        hide_passwords: row.get(1),
-                        manage: false,
-                    },
-                    collection_uuids,
-                    folder_uuid: row.get(2),
-                    is_favorite: row.get(3),
-                    archived_at: row.get(5),
-                }
+            .map(|row| Self {
+                cipher: RowSlice::new(&row).slice_from(6..).into(),
+                attachments: Vec::new(),
+                access: AccessRestrictions {
+                    read_only: row.get(0),
+                    hide_passwords: row.get(1),
+                    manage: false,
+                },
+                collection_uuids: row.get(4),
+                folder_uuid: row.get(2),
+                is_favorite: row.get(3),
+                archived_at: row.get(5),
             })
-            .collect::<Vec<_>>()
+            .collect();
+        ciphers.sort_by_key(|x| x.cipher.created_at);
+
+        let uuids: Vec<Uuid> = ciphers.iter().map(|x| x.cipher.uuid).collect();
+        let mut attachments: HashMap<Uuid, Vec<Attachment>> = HashMap::new();
+        for attachment in Attachment::find_by_ciphers(conn, &uuids).await? {
+            attachments.entry(attachment.cipher_uuid).or_default().push(attachment);
+        }
+        for cipher in &mut ciphers {
+            cipher.attachments = attachments.remove(&cipher.cipher.uuid).unwrap_or_default();
+        }
+        Ok(ciphers)
     }
 
+    /// What `find_by_org` and `find_by_user` select. The collections come from a subquery: grouping whole
+    /// items to collect them made the database sort all of the contents on disk.
+    const SELECT: &str = r"
+        SELECT uca.read_only, uca.hide_passwords, f.uuid, fav.cipher_uuid IS NOT NULL,
+               ARRAY(SELECT cc.collection_uuid FROM collection_ciphers cc WHERE cc.cipher_uuid = c.uuid), arch.archived_at, c.*
+        FROM ciphers c
+        INNER JOIN user_cipher_auth uca ON uca.cipher_uuid = c.uuid AND uca.user_uuid = $1
+        LEFT JOIN (
+            -- Only this user's folders: an org cipher is filed separately by every member,
+            -- and joining all of those rows would return it once per member.
+            folder_ciphers fc INNER JOIN folders f ON f.uuid = fc.folder_uuid AND f.user_uuid = $1
+        ) ON fc.cipher_uuid = c.uuid
+        LEFT JOIN favorites fav ON fav.cipher_uuid = c.uuid AND fav.user_uuid = $1
+        LEFT JOIN archives arch ON arch.cipher_uuid = c.uuid AND arch.user_uuid = $1";
+
     pub async fn find_by_org(conn: &Conn, user_uuid: Uuid, organization_uuid: Uuid) -> Result<Vec<Self>> {
-        let attachments = Attachment::find_by_user(conn, user_uuid);
-        let ciphers = async {
-            conn.query(
-                r"
-                SELECT false, false, f.uuid, fav.cipher_uuid IS NOT NULL, coalesce(array_agg(cc.collection_uuid), ARRAY[]::UUID[]), NULL::TIMESTAMPTZ, c.*
-                FROM ciphers c
-                INNER JOIN user_cipher_auth uca ON uca.cipher_uuid = c.uuid AND uca.user_uuid = $1
-                LEFT JOIN (
-                    -- Only this user's folders: an org cipher is filed separately by every member,
-                    -- and joining all of those rows would return it once per member.
-                    folder_ciphers fc INNER JOIN folders f ON f.uuid = fc.folder_uuid AND f.user_uuid = $1
-                ) ON fc.cipher_uuid = c.uuid
-                LEFT JOIN favorites fav ON fav.cipher_uuid = c.uuid AND fav.user_uuid = $1
-                LEFT JOIN collection_ciphers cc ON cc.cipher_uuid = c.uuid
-                WHERE c.organization_uuid = $2
-                GROUP BY c.uuid, f.uuid, fav.cipher_uuid
-                ORDER BY c.created_at ASC
-                ",
-                &[&user_uuid, &organization_uuid],
-            )
-            .await
-        };
-        let (attachments, ciphers) = futures::future::join(attachments, ciphers).await;
-        Ok(Self::join(attachments?, ciphers.ise()?))
+        let sql = format!("{} WHERE c.organization_uuid = $2", Self::SELECT);
+        let rows = conn.query(&sql, &[&user_uuid, &organization_uuid]).await.ise()?;
+        Self::from_rows(conn, rows).await
     }
 
     pub async fn find_by_user(conn: &Conn, user_uuid: Uuid) -> Result<Vec<Self>> {
-        let attachments = Attachment::find_by_user(conn, user_uuid);
-        let ciphers = async {
-            conn.query(
-                r"
-                SELECT uca.read_only, uca.hide_passwords, f.uuid, fav.cipher_uuid IS NOT NULL, coalesce(array_agg(cc.collection_uuid), ARRAY[]::UUID[]), arch.archived_at, c.*
-                FROM ciphers c
-                INNER JOIN user_cipher_auth uca ON uca.cipher_uuid = c.uuid AND uca.user_uuid = $1
-                LEFT JOIN (
-                    -- Only this user's folders: an org cipher is filed separately by every member,
-                    -- and joining all of those rows would return it once per member.
-                    folder_ciphers fc INNER JOIN folders f ON f.uuid = fc.folder_uuid AND f.user_uuid = $1
-                ) ON fc.cipher_uuid = c.uuid
-                LEFT JOIN favorites fav ON fav.cipher_uuid = c.uuid AND fav.user_uuid = $1
-                LEFT JOIN collection_ciphers cc ON cc.cipher_uuid = c.uuid
-                LEFT JOIN archives arch ON arch.cipher_uuid = c.uuid AND arch.user_uuid = $1
-                GROUP BY c.uuid, f.uuid, uca.read_only, uca.hide_passwords, fav.cipher_uuid, arch.archived_at
-                ORDER BY c.created_at ASC
-                ",
-                &[&user_uuid],
-            )
-            .await
-        };
-        let (attachments, ciphers) = futures::future::join(attachments, ciphers).await;
-        Ok(Self::join(attachments?, ciphers.ise()?))
+        let rows = conn.query(Self::SELECT, &[&user_uuid]).await.ise()?;
+        Self::from_rows(conn, rows).await
     }
 
     pub fn to_json(&self, for_user: bool) -> Value {

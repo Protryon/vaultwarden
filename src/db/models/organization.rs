@@ -2,7 +2,7 @@ use axol::{Error, ErrorExt, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::{cmp::Ordering, str::FromStr};
+use std::{cmp::Ordering, collections::HashMap, str::FromStr};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -407,46 +407,68 @@ impl UserOrganization {
 
     pub async fn to_json_user_details(&self, conn: &Conn, include_collections: bool, include_groups: bool) -> Result<Value> {
         let user = User::get(conn, self.user_uuid).await.ise()?.ok_or(Error::NotFound)?;
+        let twofactor_enabled = !TwoFactor::find_by_user_official(conn, user.uuid).await.ise()?.is_empty();
+        // The Bitwarden clients seem to call this API regardless of whether groups are enabled,
+        // so just act as if there are no groups.
+        let groups = if include_groups && CONFIG.advanced.org_groups_enabled {
+            GroupUser::find_by_user(conn, self.user_uuid, self.organization_uuid).await.ise()?
+        } else {
+            Vec::new()
+        };
+        let collections = if include_collections {
+            CollectionUser::find_by_organization_and_user_uuid(conn, self.organization_uuid, self.user_uuid).await.ise()?
+        } else {
+            Vec::new()
+        };
+        Ok(self.user_details(&user, twofactor_enabled, &groups, &collections))
+    }
 
+    /// [`Self::to_json_user_details`] of every member, without queries for each of them
+    pub async fn list_json_user_details(conn: &Conn, organization_uuid: Uuid, include_collections: bool, include_groups: bool) -> Result<Vec<Value>> {
+        let users: HashMap<Uuid, User> = User::find_by_organization(conn, organization_uuid).await?.into_iter().map(|x| (x.uuid, x)).collect();
+        let with_twofactor = TwoFactor::find_users_by_organization(conn, organization_uuid).await?;
+        let mut groups: HashMap<Uuid, Vec<GroupUser>> = HashMap::new();
+        if include_groups && CONFIG.advanced.org_groups_enabled {
+            for group in GroupUser::find_by_organization(conn, organization_uuid).await? {
+                groups.entry(group.user_uuid).or_default().push(group);
+            }
+        }
+        let mut collections: HashMap<Uuid, Vec<CollectionUser>> = HashMap::new();
+        if include_collections {
+            for collection in CollectionUser::find_by_organization(conn, organization_uuid).await? {
+                collections.entry(collection.user_uuid).or_default().push(collection);
+            }
+        }
+
+        let members = Self::find_by_org(conn, organization_uuid).await?;
+        Ok(members
+            .iter()
+            .filter_map(|member| {
+                let uuid = member.user_uuid;
+                let groups = groups.remove(&uuid).unwrap_or_default();
+                let collections = collections.remove(&uuid).unwrap_or_default();
+                users.get(&uuid).map(|user| member.user_details(user, with_twofactor.contains(&uuid), &groups, &collections))
+            })
+            .collect())
+    }
+
+    fn user_details(&self, user: &User, twofactor_enabled: bool, groups: &[GroupUser], collections: &[CollectionUser]) -> Value {
         // Because BitWarden want the status to be -1 for revoked users we need to catch that here.
         // We subtract/add a number so we can restore/activate the user to it's previous state again.
         let status = self.status() as i32;
 
-        let twofactor_enabled = !TwoFactor::find_by_user_official(conn, user.uuid).await.ise()?.is_empty();
-
-        let groups: Vec<Uuid> = if include_groups && CONFIG.advanced.org_groups_enabled {
-            GroupUser::find_by_user(conn, self.user_uuid, self.organization_uuid).await.ise()?.iter().map(|gu| gu.group_uuid).collect()
-        } else {
-            // The Bitwarden clients seem to call this API regardless of whether groups are enabled,
-            // so just act as if there are no groups.
-            Vec::with_capacity(0)
-        };
-
-        let collections: Vec<Value> = if include_collections {
-            CollectionUser::find_by_organization_and_user_uuid(conn, self.organization_uuid, self.user_uuid)
-                .await
-                .ise()?
-                .iter()
-                .map(|cu| {
-                    json!({
-                        "id": cu.collection_uuid,
-                        "readOnly": cu.read_only,
-                        "hidePasswords": cu.hide_passwords,
-                        "manage": cu.manage,
-                    })
-                })
-                .collect()
-        } else {
-            Vec::with_capacity(0)
-        };
-
-        Ok(json!({
+        json!({
             "id": self.user_uuid,
             "userId": self.user_uuid,
             "name": user.name,
             "email": user.email,
-            "groups": groups,
-            "collections": collections,
+            "groups": groups.iter().map(|gu| gu.group_uuid).collect::<Vec<_>>(),
+            "collections": collections.iter().map(|cu| json!({
+                "id": cu.collection_uuid,
+                "readOnly": cu.read_only,
+                "hidePasswords": cu.hide_passwords,
+                "manage": cu.manage,
+            })).collect::<Vec<_>>(),
 
             "status": status,
             "type": self.type_manager_as_custom(),
@@ -462,7 +484,7 @@ impl UserOrganization {
             "accessSecretsManager": false,
 
             "object": "organizationUserUserDetails",
-        }))
+        })
     }
 
     pub fn to_json_user_access_restrictions(&self, col_user: &CollectionUser) -> Value {
@@ -559,8 +581,8 @@ impl UserOrganization {
     pub async fn find_by_email_and_organization(conn: &Conn, email: &str, organization_uuid: Uuid) -> Result<Option<Self>> {
         Ok(conn
             .query_opt(
-                r"SELECT * FROM user_organizations uo INNER JOIN users u ON u.uuid == uo.user_id WHERE uo.organization_uuid = $1 AND u.email ILIKE $2",
-                &[&organization_uuid, &email],
+                r"SELECT uo.* FROM user_organizations uo INNER JOIN users u ON u.uuid = uo.user_uuid WHERE uo.organization_uuid = $1 AND u.email = $2",
+                &[&organization_uuid, &email.to_lowercase()],
             )
             .await
             .ise()?

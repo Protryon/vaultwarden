@@ -18,7 +18,7 @@ use crate::db::{
     OrgPolicyErr, OrgPolicyType, Organization, OrganizationApiKey, OrganizationPolicy, TwoFactor, User, UserOrgStatus, UserOrgType, UserOrganization,
 };
 use crate::events::log_event;
-use crate::util::AutoTxn;
+use crate::util::{AutoTxn, json_list};
 use crate::{CONFIG, mail, util::convert_json_key_lcase_first};
 
 pub fn route(router: Router) -> Router {
@@ -391,19 +391,20 @@ async fn get_org_collections_details(Path(org_uuid): Path<Uuid>, headers: Manage
 
     let coll_users = CollectionUser::find_by_organization(&conn, org_uuid).await?;
 
-    //TODO: N+1 query
+    let coll_groups = if CONFIG.advanced.org_groups_enabled {
+        CollectionGroup::find_by_organization(&conn, org_uuid).await?
+    } else {
+        // The Bitwarden clients seem to call this API regardless of whether groups are enabled,
+        // so just act as if there are no groups.
+        Vec::new()
+    };
+
     for col in Collection::find_by_organization(&conn, org_uuid).await? {
-        let groups: Vec<Value> = if CONFIG.advanced.org_groups_enabled {
-            CollectionGroup::find_by_collection(&conn, col.uuid)
-                .await?
-                .iter()
-                .map(|collection_group| SelectionReadOnly::to_collection_group_details_read_only(collection_group).to_json())
-                .collect()
-        } else {
-            // The Bitwarden clients seem to call this API regardless of whether groups are enabled,
-            // so just act as if there are no groups.
-            Vec::with_capacity(0)
-        };
+        let groups: Vec<Value> = coll_groups
+            .iter()
+            .filter(|collection_group| collection_group.collection_uuid == col.uuid)
+            .map(|collection_group| SelectionReadOnly::to_collection_group_details_read_only(collection_group).to_json())
+            .collect();
 
         let mut assigned = false;
         let users: Vec<Value> = coll_users
@@ -823,17 +824,11 @@ struct OrgIdData {
 async fn get_org_details(Query(data): Query<OrgIdData>, headers: Headers) -> Result<Json<Value>> {
     let conn = DB.get().await.ise()?;
 
-    Ok(Json(json!({
-        "data": _get_org_details(data.organization_id, headers.user.uuid, &conn).await?,
-        "object": "list",
-        "continuationToken": null,
-    })))
+    Ok(Json(json_list(_get_org_details(data.organization_id, headers.user.uuid, &conn).await?)))
 }
 
-async fn _get_org_details(org_uuid: Uuid, user_uuid: Uuid, conn: &Conn) -> Result<Value> {
-    let ciphers_json = FullCipher::find_by_org(conn, user_uuid, org_uuid).await?.iter().map(|x| x.to_json(false)).collect::<Vec<_>>();
-
-    Ok(Value::Array(ciphers_json))
+async fn _get_org_details(org_uuid: Uuid, user_uuid: Uuid, conn: &Conn) -> Result<Vec<Value>> {
+    Ok(FullCipher::find_by_org(conn, user_uuid, org_uuid).await?.iter().map(|x| x.to_json(false)).collect())
 }
 
 /// What the member can use in the organization: the ciphers of their collections and, for those with
@@ -846,11 +841,7 @@ async fn get_assigned_org_details(Query(data): Query<OrgIdData>, headers: Header
     }
     let ciphers = FullCipher::find_by_org(&conn, headers.user.uuid, data.organization_id).await?;
 
-    Ok(Json(json!({
-        "data": ciphers.iter().map(|x| x.to_json(true)).collect::<Vec<_>>(),
-        "object": "list",
-        "continuationToken": null,
-    })))
+    Ok(Json(json_list(ciphers.iter().map(|x| x.to_json(true)).collect())))
 }
 
 #[derive(Deserialize)]
@@ -945,18 +936,10 @@ struct GetOrgUserData {
 
 async fn get_org_users(Query(data): Query<GetOrgUserData>, Path(org_uuid): Path<Uuid>, headers: ManagerHeadersLoose) -> Result<Json<Value>> {
     check_org_id(org_uuid, headers.org_id)?;
-    let mut users_json = Vec::new();
     let conn = DB.get().await.ise()?;
 
-    for u in UserOrganization::find_by_org(&conn, org_uuid).await? {
-        users_json.push(u.to_json_user_details(&conn, data.include_collections.unwrap_or(false), data.include_groups.unwrap_or(false)).await?);
-    }
-
-    Ok(Json(json!({
-        "data": users_json,
-        "object": "list",
-        "continuationToken": null,
-    })))
+    let (include_collections, include_groups) = (data.include_collections.unwrap_or(false), data.include_groups.unwrap_or(false));
+    Ok(Json(json_list(UserOrganization::list_json_user_details(&conn, org_uuid, include_collections, include_groups).await?)))
 }
 
 async fn post_org_keys(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders, data: Json<OrgKeyData>) -> Result<Json<Value>> {
@@ -3089,7 +3072,7 @@ async fn get_org_export(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) ->
                 "continuationToken": null,
             },
             "ciphers": {
-                "data": convert_json_key_lcase_first(_get_org_details(org_uuid, headers.user.uuid, &conn).await?),
+                "data": convert_json_key_lcase_first(Value::Array(_get_org_details(org_uuid, headers.user.uuid, &conn).await?)),
                 "object": "list",
                 "continuationToken": null,
             }
@@ -3098,7 +3081,7 @@ async fn get_org_export(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) ->
         // v2023.1.0 and newer response
         Json(json!({
             "collections": convert_json_key_lcase_first(_get_org_collections(&conn, org_uuid).await?),
-            "ciphers": convert_json_key_lcase_first(_get_org_details(org_uuid, headers.user.uuid, &conn).await?),
+            "ciphers": convert_json_key_lcase_first(Value::Array(_get_org_details(org_uuid, headers.user.uuid, &conn).await?)),
         }))
     })
 }
@@ -4403,5 +4386,50 @@ mod tests {
         let members = owner.get(&format!("/api/organizations/{org_id}/users")).await.json();
         let member = members["data"].as_array().unwrap().iter().find(|m| m["email"] == invited.email).unwrap().clone();
         assert_eq!(member["status"], 1, "should only need confirming: {member}");
+    }
+
+    /// The import of the admin console for members, which old clients have
+    #[tokio::test]
+    async fn import_members() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let import = async |deleted: bool| {
+            let user = json!({ "email": member.email, "externalId": "x", "deleted": deleted });
+            let body = json!({ "groups": [], "users": [user], "overwriteExisting": false });
+            owner.post(&format!("/api/organizations/{org_id}/import"), body).await.assert_ok();
+            owner.get(&format!("/api/organizations/{org_id}/users")).await.json()["data"].as_array().unwrap().len()
+        };
+        assert_eq!(import(false).await, 2);
+        assert_eq!(import(false).await, 2);
+        assert_eq!(import(true).await, 1);
+    }
+
+    /// The list of members is built in another way than a single member
+    #[tokio::test]
+    async fn member_list_matches_single_members() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        member.enable_totp().await;
+        let org_id = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let collection = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let member_id = owner.add_org_member_scoped(&org_id, &member, &[(&collection, true, true)]).await;
+        let group = json!({ "name": "Group", "accessAll": false, "collections": [{ "id": collection, "readOnly": true, "hidePasswords": false, "manage": false }], "users": [member_id] });
+        owner.post(&format!("/api/organizations/{org_id}/groups"), group).await.assert_ok();
+        let query = "includeCollections=true&includeGroups=true";
+        let list = owner.get(&format!("/api/organizations/{org_id}/users?{query}")).await.json();
+        assert_eq!(list["data"].as_array().unwrap().len(), 2);
+        for listed in list["data"].as_array().unwrap() {
+            let single = owner.get(&format!("/api/organizations/{org_id}/users/{}?{query}", listed["id"].as_str().unwrap())).await;
+            assert_eq!(*listed, single.json());
+        }
+        let listed = list["data"].as_array().unwrap().iter().find(|m| m["email"] == member.email).unwrap();
+        assert_eq!(listed["twoFactorEnabled"], true);
+        assert_eq!(listed["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["collections"], json!([{ "id": collection, "readOnly": true, "hidePasswords": true, "manage": false }]));
+
+        let details = owner.get(&format!("/api/organizations/{org_id}/collections/details")).await.json();
+        let details = details["data"].as_array().unwrap().iter().find(|c| c["id"] == *collection).unwrap().clone();
+        assert_eq!((details["groups"].as_array().unwrap().len(), &details["users"][0]["id"]), (1, &json!(member_id)), "{details}");
     }
 }
