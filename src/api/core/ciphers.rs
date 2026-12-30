@@ -16,7 +16,7 @@ use crate::{
     auth::Headers,
     db::{
         Archive, Attachment, Cipher, CipherType, Collection, CollectionCipher, CollectionWithAccess, Conn, DB, EventType, Folder, FullCipher, KeyId,
-        OrgPolicyType, OrganizationPolicy, RepromptType, UserOrgType, UserOrganization, is_blob_encrypted,
+        OrgPolicyType, OrganizationPolicy, RepromptType, UserOrgStatus, UserOrgType, UserOrganization, is_blob_encrypted,
     },
     events::log_event,
     util::{AutoTxn, deserialize_blank_as_none, json_list},
@@ -523,10 +523,14 @@ pub async fn update_cipher_from_data(
     let transfer_cipher = cipher.organization_uuid.is_none() && data.organization_id.is_some();
 
     if let Some(org_id) = data.organization_id {
-        match UserOrganization::get(conn, headers.user.uuid, org_id).await? {
+        match UserOrganization::get(conn, headers.user.uuid, org_id).await?.filter(|m| m.has_status(UserOrgStatus::Confirmed)) {
             None => err!("You don't have permission to add item to organization"),
             Some(org_user) => {
-                if shared_to_collection || org_user.has_full_access() || cipher.is_write_accessible_to_user(conn, headers.user.uuid).await? {
+                // Write access to the cipher only counts when it already belongs to this organization.
+                if shared_to_collection
+                    || org_user.has_full_access()
+                    || (!transfer_cipher && cipher.is_write_accessible_to_user(conn, headers.user.uuid).await?)
+                {
                     cipher.organization_uuid = Some(org_id);
                     // After some discussion in PR #1329 re-added the user_uuid = None again.
                     // TODO: Audit/Check the whole save/update cipher chain.
@@ -641,6 +645,9 @@ pub async fn post_ciphers_import(mut conn: AutoTxn, headers: Headers, data: Json
     for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
         let folder_uuid = relations_map.get(&index).and_then(|i| Some(folders.get(*i)?.uuid));
         cipher_data.folder_id = folder_uuid;
+        // A personal import always creates personal ciphers.
+        // Upstream: https://github.com/bitwarden/server/blob/b06b81c1fb33ce9c9872b96397ba2b4d879b66af/src/Api/Tools/Controllers/ImportCiphersController.cs#L58
+        cipher_data.organization_id = None;
 
         let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone().unwrap_or_default());
         update_cipher_from_data(&mut cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await?;
@@ -663,6 +670,11 @@ pub async fn put_cipher(mut conn: AutoTxn, Path(uuid): Path<Uuid>, headers: Head
         Some(cipher) => cipher,
         None => err!("Cipher doesn't exist"),
     };
+
+    // Moving a cipher into an organization is only possible through the share endpoints.
+    if cipher.organization_uuid != data.organization_id {
+        err!("Organization mismatch. Please resync the client before updating the cipher")
+    }
 
     // TODO: Check if only the folder ID or favorite status is being changed.
     // These are per-user properties that technically aren't part of the
@@ -799,8 +811,13 @@ async fn post_collections_inner(conn: AutoTxn, uuid: Uuid, headers: Headers, dat
         None => err!("Cipher doesn't exist"),
     };
 
-    if cipher.organization_uuid.is_none() {
+    let Some(org_uuid) = cipher.organization_uuid else {
         err!("Not org cipher");
+    };
+
+    // Whoever can't see the passwords could otherwise move the item to where they can.
+    if cipher.get_access_restrictions(&conn, headers.user.uuid).await?.is_none_or(|access| access.hide_passwords) {
+        err!("You don't have permission to change the collections of this cipher");
     }
 
     let posted_collections: HashSet<Uuid> = data.collection_ids.iter().cloned().collect();
@@ -808,7 +825,7 @@ async fn post_collections_inner(conn: AutoTxn, uuid: Uuid, headers: Headers, dat
 
     for collection in posted_collections.symmetric_difference(&current_collections) {
         //TODO: N+1 query
-        match Collection::get_for_user_writable(&conn, headers.user.uuid, *collection).await? {
+        match Collection::get_for_user_writable(&conn, headers.user.uuid, *collection).await?.filter(|c| c.organization_uuid == org_uuid) {
             None => err!("Invalid collection ID provided"),
             Some(collection) => {
                 if posted_collections.contains(&collection.uuid) {
@@ -822,17 +839,7 @@ async fn post_collections_inner(conn: AutoTxn, uuid: Uuid, headers: Headers, dat
         }
     }
 
-    log_event(
-        EventType::CipherUpdatedCollections,
-        cipher.uuid,
-        cipher.organization_uuid.unwrap(),
-        headers.user.uuid,
-        headers.device.atype,
-        Utc::now(),
-        headers.ip,
-        &conn,
-    )
-    .await?;
+    log_event(EventType::CipherUpdatedCollections, cipher.uuid, org_uuid, headers.user.uuid, headers.device.atype, Utc::now(), headers.ip, &conn).await?;
 
     let conn = conn.commit().await?;
 
@@ -870,6 +877,13 @@ pub struct ShareCipherData {
 pub async fn put_cipher_share(mut conn: AutoTxn, Path(uuid): Path<Uuid>, headers: Headers, data: Json<ShareCipherData>) -> Result<Json<Value>> {
     let data: ShareCipherData = data.0;
 
+    if data.cipher.organization_id.is_none() {
+        err!("Cipher OrganizationId is required.")
+    }
+    if data.collection_ids.is_empty() {
+        err!("You must select at least one collection.")
+    }
+
     let out = share_cipher_by_uuid(uuid, data, &headers, &mut conn).await?;
     conn.commit().await?;
     Ok(out)
@@ -901,6 +915,9 @@ pub async fn put_cipher_share_selected(mut conn: AutoTxn, headers: Headers, data
             Some(ref id) => cipher_ids.push(*id),
             None => err!("Request missing ids field"),
         };
+        if cipher.organization_id.is_none() {
+            err!("Cipher OrganizationId is required.")
+        }
     }
 
     while let Some(cipher) = data.ciphers.pop() {
@@ -925,11 +942,16 @@ async fn share_cipher_by_uuid(uuid: Uuid, data: ShareCipherData, headers: &Heade
         None => err!("Cipher doesn't exist"),
     };
 
+    if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.cipher.organization_id {
+        err!("Organization mismatch. Please resync the client before updating the cipher")
+    }
+
     let mut shared_to_collection = false;
 
     //TODO: N+1 query
     for uuid in &data.collection_ids {
-        match Collection::find_by_uuid_and_user_writable(conn, *uuid, headers.user.uuid).await? {
+        let collection = Collection::find_by_uuid_and_user_writable(conn, *uuid, headers.user.uuid).await?;
+        match collection.filter(|c| Some(c.organization_uuid) == data.cipher.organization_id) {
             None => err!("Invalid collection ID provided"),
             Some(collection) => {
                 CollectionCipher::save(conn, cipher.uuid, collection.uuid).await?;
@@ -1397,7 +1419,7 @@ pub async fn delete_all(conn: AutoTxn, Query(organization): Query<OrganizationId
             match UserOrganization::get(&conn, user.uuid, org_id).await? {
                 None => err!("You don't have permission to purge the organization vault"),
                 Some(user_org) => {
-                    if user_org.atype == UserOrgType::Owner {
+                    if user_org.atype == UserOrgType::Owner && user_org.has_status(UserOrgStatus::Confirmed) {
                         Cipher::delete_all_by_organization(&conn, org_id).await?;
                         ws_users().send_user_update(UpdateType::SyncVault, &conn, &user).await?;
 
@@ -2409,5 +2431,125 @@ mod tests {
         let folder = client.create_folder("2.folder|mac").await;
         client.post(&format!("/api/folders/{folder}/delete"), json!(null)).await.assert_ok();
         assert_eq!(client.get("/api/folders").await.json()["data"], json!([]));
+    }
+
+    // --- Who may write where ------------------------------------------------
+
+    async fn personal_cipher_update(client: &TestClient, id: &str, org_id: &str) -> crate::test_harness::TestResponse {
+        let body = json!({ "type": 1, "name": "2.moved|mac", "organizationId": org_id, "login": {}, "lastKnownRevisionDate": null });
+        client.put(&format!("/api/ciphers/{id}"), body).await
+    }
+
+    #[tokio::test]
+    async fn purging_an_organization_needs_an_active_owner() {
+        let owner = TestClient::register_and_login().await;
+        let second = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Purge").await["id"].as_str().unwrap().to_string();
+        let col = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let id = owner.create_org_cipher(&org_id, &col, "2.kept|mac").await["id"].as_str().unwrap().to_string();
+        owner.add_org_member(&org_id, &second).await;
+
+        let purge = format!("/api/ciphers/purge?organizationId={org_id}");
+        let password = json!({ "masterPasswordHash": second.master_password_hash });
+        let state = "UPDATE user_organizations SET atype = 0, status = $2, revoked = $3 WHERE user_uuid = $1";
+        for (status, revoked) in [(0, false), (1, false), (2, true)] {
+            second.sql(state, &[&second.user_id.unwrap(), &status, &revoked]).await;
+            second.post(&purge, password.clone()).await.assert_status(400);
+            owner.get(&format!("/api/ciphers/{id}")).await.assert_ok();
+        }
+
+        second.sql(state, &[&second.user_id.unwrap(), &2, &false]).await;
+        second.post(&purge, password).await.assert_ok();
+        owner.get(&format!("/api/ciphers/{id}")).await.assert_status(400);
+    }
+
+    #[tokio::test]
+    async fn personal_items_only_move_into_writable_collections() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Move").await["id"].as_str().unwrap().to_string();
+        let writable = owner.create_org_collection(&org_id, "2.writable|mac").await;
+        let readable = owner.create_org_collection(&org_id, "2.readable|mac").await;
+        owner.add_org_member_scoped(&org_id, &member, &[(&writable, false, false), (&readable, true, false)]).await;
+        let id = member.create_login_cipher("2.mine|mac").await["id"].as_str().unwrap().to_string();
+
+        // Without naming a collection
+        personal_cipher_update(&member, &id, &org_id).await.assert_status(400);
+        let share = async |collections: &[&String]| {
+            let cipher = json!({ "id": id, "type": 1, "name": "2.mine|mac", "organizationId": org_id, "login": {}, "lastKnownRevisionDate": null });
+            member.put(&format!("/api/ciphers/{id}/share"), json!({ "cipher": cipher, "collectionIds": collections })).await
+        };
+        share(&[]).await.assert_status(400);
+        share(&[&readable]).await.assert_status(400);
+        assert!(member.get(&format!("/api/ciphers/{id}")).await.json()["organizationId"].is_null());
+
+        let import = json!({
+            "folders": [],
+            "folderRelationships": [],
+            "ciphers": [{ "type": 1, "name": "2.imported|mac", "organizationId": org_id, "login": {} }],
+        });
+        member.post("/api/ciphers/import", import).await.assert_ok();
+        let sync = member.get("/api/sync").await.json();
+        let imported = sync["ciphers"].as_array().unwrap().iter().find(|c| c["name"] == "2.imported|mac").expect("imported item");
+        assert!(imported["organizationId"].is_null());
+
+        share(&[&writable]).await.assert_ok();
+        assert_eq!(owner.get(&format!("/api/ciphers/{id}")).await.json()["organizationId"], org_id);
+    }
+
+    #[tokio::test]
+    async fn collections_of_another_organization_are_refused() {
+        let owner = TestClient::register_and_login().await;
+        let org_a = owner.create_org("A").await["id"].as_str().unwrap().to_string();
+        let org_b = owner.create_org("B").await["id"].as_str().unwrap().to_string();
+        let col_a = owner.create_org_collection(&org_a, "2.a|mac").await;
+        let col_b = owner.create_org_collection(&org_b, "2.b|mac").await;
+
+        let item = owner.create_org_cipher(&org_a, &col_a, "2.item|mac").await["id"].as_str().unwrap().to_string();
+        for route in ["collections", "collections_v2"] {
+            owner.put(&format!("/api/ciphers/{item}/{route}"), json!({ "collectionIds": [col_a, col_b] })).await.assert_status(400);
+        }
+        let personal = owner.create_login_cipher("2.personal|mac").await["id"].as_str().unwrap().to_string();
+        let cipher = json!({ "id": personal, "type": 1, "name": "2.p|mac", "organizationId": org_a, "login": {}, "lastKnownRevisionDate": null });
+        owner.put(&format!("/api/ciphers/{personal}/share"), json!({ "cipher": cipher, "collectionIds": [col_b] })).await.assert_status(400);
+        // Nor can an item change its organization
+        let cipher = json!({ "id": item, "type": 1, "name": "2.i|mac", "organizationId": org_b, "login": {}, "lastKnownRevisionDate": null });
+        owner.put(&format!("/api/ciphers/{item}/share"), json!({ "cipher": cipher, "collectionIds": [col_b] })).await.assert_status(400);
+    }
+
+    #[tokio::test]
+    async fn hidden_passwords_cannot_be_moved_to_where_they_are_visible() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Hidden").await["id"].as_str().unwrap().to_string();
+        let hidden = owner.create_org_collection(&org_id, "2.hidden|mac").await;
+        let visible = owner.create_org_collection(&org_id, "2.visible|mac").await;
+        owner.add_org_member_scoped(&org_id, &member, &[(&hidden, false, true), (&visible, false, false)]).await;
+        let id = owner.create_org_cipher(&org_id, &hidden, "2.item|mac").await["id"].as_str().unwrap().to_string();
+
+        let both = json!({ "collectionIds": [hidden, visible] });
+        member.put(&format!("/api/ciphers/{id}/collections_v2"), both.clone()).await.assert_status(400);
+        assert_eq!(member.get(&format!("/api/ciphers/{id}")).await.json()["viewPassword"], false);
+        owner.put(&format!("/api/ciphers/{id}/collections_v2"), both).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn items_left_without_a_collection_stay_reachable_for_admins() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Unassigned").await["id"].as_str().unwrap().to_string();
+        let col = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let other = owner.create_org_collection(&org_id, "2.other|mac").await;
+        owner.add_org_member_scoped(&org_id, &member, &[(&col, false, false), (&other, false, false)]).await;
+        let id = owner.create_org_cipher(&org_id, &col, "2.item|mac").await["id"].as_str().unwrap().to_string();
+
+        owner.delete(&format!("/api/organizations/{org_id}/collections/{col}")).await.assert_ok();
+        let listed = async |client: &TestClient| client.get("/api/sync").await.json()["ciphers"].as_array().unwrap().iter().any(|c| c["id"] == *id);
+        assert!(listed(&owner).await);
+        assert!(!listed(&member).await);
+        member.get(&format!("/api/ciphers/{id}")).await.assert_status(400);
+        // And the owner can put it back into one
+        owner.put(&format!("/api/ciphers/{id}/collections_v2"), json!({ "collectionIds": [other] })).await.assert_ok();
+        assert!(listed(&member).await);
     }
 }

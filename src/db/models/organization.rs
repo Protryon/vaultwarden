@@ -600,6 +600,25 @@ impl UserOrganization {
         self.status() == status
     }
 
+    /// Whether this is one of the owners the organization can still be managed with.
+    pub fn is_active_owner(&self) -> bool {
+        self.atype == UserOrgType::Owner && self.has_status(UserOrgStatus::Confirmed)
+    }
+
+    /// Whether the member may change the collection and who has access to it: owners, admins, managers
+    /// with full access, and whoever was given the "manage" right on it.
+    pub async fn may_manage_collection(&self, conn: &Conn, collection_uuid: Uuid) -> Result<bool> {
+        Ok(conn
+            .query_opt(
+                r"SELECT 1 FROM collections c WHERE c.uuid = $1 AND c.organization_uuid = $2
+        AND ($4 OR EXISTS (SELECT 1 FROM user_collection_auth uca WHERE uca.collection_uuid = c.uuid AND uca.user_uuid = $3 AND uca.manage))",
+                &[&collection_uuid, &self.organization_uuid, &self.user_uuid, &self.has_full_access()],
+            )
+            .await
+            .ise()?
+            .is_some())
+    }
+
     pub fn has_full_access(&self) -> bool {
         (self.access_all || self.atype >= UserOrgType::Admin) && self.has_status(UserOrgStatus::Confirmed)
     }
@@ -612,9 +631,11 @@ impl UserOrganization {
             .map(Into::into))
     }
 
+    /// Memberships in that state. Revoked ones only count while the invite is still open, so that
+    /// signing up accepts it either way.
     pub async fn find_by_user_with_status(conn: &Conn, user_uuid: Uuid, status: UserOrgStatus) -> Result<Vec<Self>> {
         Ok(conn
-            .query(r"SELECT * FROM user_organizations WHERE user_uuid = $1 AND status = $2", &[&user_uuid, &(status as i32)])
+            .query(r"SELECT * FROM user_organizations WHERE user_uuid = $1 AND status = $2 AND (NOT revoked OR status = 0)", &[&user_uuid, &(status as i32)])
             .await
             .ise()?
             .into_iter()
@@ -629,7 +650,7 @@ impl UserOrganization {
     pub async fn count_accepted_and_confirmed_by_user(conn: &Conn, user_uuid: Uuid) -> Result<i64> {
         Ok(conn
             .query_one(
-                r"SELECT COUNT(1) FROM user_organizations WHERE user_uuid = $1 AND (status = $2 OR status = $3)",
+                r"SELECT COUNT(1) FROM user_organizations WHERE user_uuid = $1 AND (status = $2 OR status = $3) AND NOT revoked",
                 &[&user_uuid, &(UserOrgStatus::Accepted as i32), &(UserOrgStatus::Confirmed as i32)],
             )
             .await
@@ -705,10 +726,11 @@ impl UserOrganization {
         Ok(rows > 0)
     }
 
+    /// Without the revoked ones: they can't use the organization.
     pub async fn count_confirmed_by_org_and_type(conn: &Conn, organization_uuid: Uuid, atype: UserOrgType) -> Result<i64> {
         Ok(conn
             .query_one(
-                r"SELECT COUNT(1) FROM user_organizations WHERE organization_uuid = $1 AND atype = $2 AND status = $3",
+                r"SELECT COUNT(1) FROM user_organizations WHERE organization_uuid = $1 AND atype = $2 AND status = $3 AND NOT revoked",
                 &[&organization_uuid, &(atype as i32), &(UserOrgStatus::Confirmed as i32)],
             )
             .await
@@ -716,9 +738,11 @@ impl UserOrganization {
             .get(0))
     }
 
+    /// Organizations that the user is an active member of. An invite alone doesn't entitle an
+    /// organization to the user's events.
     pub async fn get_organization_uuid_by_user(conn: &Conn, user_uuid: Uuid) -> Result<Vec<Uuid>> {
         Ok(conn
-            .query(r"SELECT organization_uuid FROM user_organizations WHERE user_uuid = $1", &[&user_uuid])
+            .query(r"SELECT organization_uuid FROM user_organizations WHERE user_uuid = $1 AND status = 2 AND NOT revoked", &[&user_uuid])
             .await
             .ise()?
             .into_iter()
@@ -732,7 +756,7 @@ impl UserOrganization {
                 r"SELECT uo.*
         FROM user_organizations uo
         INNER JOIN organization_policies op ON op.organization_uuid = uo.organization_uuid AND uo.user_uuid = $1 AND op.atype = $2 AND op.enabled
-        WHERE uo.status = 2
+        WHERE uo.status = 2 AND NOT uo.revoked
         ",
                 &[&user_uuid, &(policy_type as i32)],
             )
@@ -750,7 +774,7 @@ impl UserOrganization {
             SELECT count(1)
             FROM user_organizations uo
             INNER JOIN ciphers c ON c.uuid = $2 AND c.organization_uuid = uo.organization_uuid
-            WHERE uo.user_uuid = $1 AND (uo.atype = $3 OR uo.atype = $4)
+            WHERE uo.user_uuid = $1 AND (uo.atype = $3 OR uo.atype = $4) AND uo.status = 2 AND NOT uo.revoked
         ",
                 &[&user_uuid, &cipher_uuid, &(UserOrgType::Owner as i32), &(UserOrgType::Admin as i32)],
             )

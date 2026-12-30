@@ -179,7 +179,7 @@ impl OrganizationPolicy {
         SELECT op.*
         FROM organization_policies op
         INNER JOIN user_organizations uo ON uo.organization_uuid = op.organization_uuid
-        WHERE uo.user_uuid = $1 AND (uo.status = 2 OR uo.status = 1) AND op.atype = $2 AND op.enabled
+        WHERE uo.user_uuid = $1 AND (uo.status = 2 OR uo.status = 1) AND NOT uo.revoked AND op.atype = $2 AND op.enabled
         ",
                 &[&user_uuid, &(policy_type as i32)],
             )
@@ -197,7 +197,7 @@ impl OrganizationPolicy {
         SELECT op.*
         FROM organization_policies op
         INNER JOIN user_organizations uo ON uo.organization_uuid = op.organization_uuid
-        WHERE uo.user_uuid = $1 AND uo.status = 2 AND op.atype = $2 AND op.enabled
+        WHERE uo.user_uuid = $1 AND uo.status = 2 AND NOT uo.revoked AND op.atype = $2 AND op.enabled
         ",
                 &[&user_uuid, &(policy_type as i32)],
             )

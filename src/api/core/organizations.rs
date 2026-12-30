@@ -289,7 +289,7 @@ async fn leave_organization(Path(org_uuid): Path<Uuid>, headers: Headers) -> Res
     match UserOrganization::get(&conn, headers.user.uuid, org_uuid).await? {
         None => err!("User not part of organization"),
         Some(user_org) => {
-            if user_org.atype == UserOrgType::Owner && UserOrganization::count_confirmed_by_org_and_type(&conn, org_uuid, UserOrgType::Owner).await? <= 1 {
+            if user_org.is_active_owner() && UserOrganization::count_confirmed_by_org_and_type(&conn, org_uuid, UserOrgType::Owner).await? <= 1 {
                 err!("The last owner can't leave")
             }
 
@@ -1165,12 +1165,16 @@ async fn accept_invite(
         org_uuid,
         user_id,
     }): Path<OrgUserId>,
+    headers: Headers,
     data: Json<AcceptData>,
 ) -> Result<()> {
     // The web-vault passes org_uuid and org_user_id in the URL, but we are just reading them from the JWT instead.
     // An invitation to the server itself has no organization, and the nil id in its link.
     let data: AcceptData = data.0;
     let claims = decode_invite(&data.token)?;
+    if claims.email.to_lowercase() != headers.user.email.to_lowercase() {
+        err!("Invitation was issued to a different account", "Claim does not match the user")
+    }
     let conn = DB.get().await.ise()?;
 
     match User::find_by_email(&conn, &claims.email).await? {
@@ -1417,7 +1421,7 @@ async fn edit_user(
         err!("Only Owners can edit Owner users")
     }
 
-    if user_to_edit.atype == UserOrgType::Owner && data.r#type != UserOrgType::Owner && user_to_edit.status() == UserOrgStatus::Confirmed {
+    if user_to_edit.is_active_owner() && data.r#type != UserOrgType::Owner {
         // Removing owner permission, check that there is at least one other confirmed owner
         if UserOrganization::count_confirmed_by_org_and_type(&conn, org_uuid, UserOrgType::Owner).await? <= 1 {
             err!("Can't delete the last owner")
@@ -1546,7 +1550,7 @@ async fn _delete_user(
         err!("Only Owners can delete Admins or Owners")
     }
 
-    if user_to_delete.atype == UserOrgType::Owner && user_to_delete.status() == UserOrgStatus::Confirmed {
+    if user_to_delete.is_active_owner() {
         // Removing owner, check that there is at least one other confirmed owner
         if UserOrganization::count_confirmed_by_org_and_type(conn, org_uuid, UserOrgType::Owner).await? <= 1 {
             err!("Can't delete the last owner")
@@ -1661,7 +1665,9 @@ async fn post_org_import(mut conn: AutoTxn, Query(query): Query<OrgIdData>, head
     let headers: Headers = headers.into();
 
     let mut ciphers = Vec::new();
-    for cipher_data in data.ciphers {
+    for mut cipher_data in data.ciphers {
+        // Whatever the export says, the items go to the organization of the URL.
+        cipher_data.organization_id = Some(org_uuid);
         let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone().unwrap_or_default());
         update_cipher_from_data(&mut cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await?;
         ciphers.push(cipher);
@@ -1827,7 +1833,8 @@ async fn put_policy(
 
             // Policy only applies to non-Owner/non-Admin members who have accepted joining the org
             // Invited users still need to accept the invite and will get an error when they try to accept the invite.
-            if user_twofactor_disabled && member.atype < UserOrgType::Admin && member.status() != UserOrgStatus::Invited {
+            // Revoked users have no access, and are checked when they get restored.
+            if user_twofactor_disabled && member.atype < UserOrgType::Admin && !matches!(member.status(), UserOrgStatus::Invited | UserOrgStatus::Revoked) {
                 if CONFIG.mail_enabled() {
                     let org = Organization::get(&conn, member.organization_uuid).await?.unwrap();
                     let user = User::get(&conn, member.user_uuid).await?.unwrap();
@@ -1860,7 +1867,7 @@ async fn put_policy(
             // Those users will not be allowed to accept or be activated because of the policy checks done there.
             // We check if the count is larger then 1, because it includes this organization also.
             if member.atype < UserOrgType::Admin
-                && member.status() != UserOrgStatus::Invited
+                && !matches!(member.status(), UserOrgStatus::Invited | UserOrgStatus::Revoked)
                 && UserOrganization::count_accepted_and_confirmed_by_user(&conn, member.user_uuid).await? > 1
             {
                 if CONFIG.mail_enabled() {
@@ -1999,22 +2006,13 @@ async fn import(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHead
 
     for user_data in &data.users {
         if user_data.deleted {
-            // If user is marked for deletion and it exists, delete it
+            // If user is marked for deletion and it exists, delete it, with the checks of any other removal
             if let Some(user_org) = UserOrganization::find_by_email_and_organization(&conn, &user_data.email, org_uuid).await? {
-                //TODO: all these log events should be in the model
-                log_event(
-                    EventType::OrganizationUserRemoved,
-                    user_org.user_uuid,
+                let path = Path(OrgUserId {
                     org_uuid,
-                    headers.user.uuid,
-                    headers.device.atype,
-                    Utc::now(),
-                    headers.ip,
-                    &conn,
-                )
-                .await?;
-
-                user_org.delete(&conn).await?;
+                    user_id: user_org.user_uuid,
+                });
+                _delete_user(path, &headers, &conn).await?;
             }
 
         // If user is not part of the organization, but it exists
@@ -2061,7 +2059,7 @@ async fn import(conn: AutoTxn, Path(org_uuid): Path<Uuid>, headers: OrgAdminHead
     if data.overwrite_existing {
         for user_org in UserOrganization::find_by_org_and_type(&conn, org_uuid, UserOrgType::User).await? {
             if let Some(user_email) = User::get(&conn, user_org.user_uuid).await?.map(|u| u.email)
-                && !data.users.iter().any(|u| u.email == user_email)
+                && !data.users.iter().any(|u| u.email.to_lowercase() == user_email.to_lowercase())
             {
                 log_event(
                     EventType::OrganizationUserRemoved,
@@ -2167,7 +2165,7 @@ async fn _revoke_organization_user(org_uuid: Uuid, user_id: Uuid, headers: &OrgA
             if user_org.atype == UserOrgType::Owner && headers.org_user_type != UserOrgType::Owner {
                 err!("Only owners can revoke other owners")
             }
-            if user_org.atype == UserOrgType::Owner && UserOrganization::count_confirmed_by_org_and_type(conn, org_uuid, UserOrgType::Owner).await? <= 1 {
+            if user_org.is_active_owner() && UserOrganization::count_confirmed_by_org_and_type(conn, org_uuid, UserOrgType::Owner).await? <= 1 {
                 err!("Organization must have at least one confirmed owner")
             }
 
@@ -3004,8 +3002,8 @@ async fn put_reset_password_enrollment(
     }
 
     let mut org_user = match UserOrganization::get(&conn, headers.user.uuid, org_uuid).await? {
-        Some(u) => u,
-        None => err!("User to enroll isn't member of required organization"),
+        Some(u) if u.has_status(UserOrgStatus::Confirmed) => u,
+        _ => err!("User to enroll isn't member of required organization"),
     };
 
     check_reset_password_applicable(org_uuid, &conn).await?;
@@ -4520,5 +4518,144 @@ mod tests {
         owner.sql("UPDATE organizations SET private_key = NULL, public_key = NULL WHERE uuid = $1", &[&id]).await;
         owner.post(&url, keys).await.assert_ok();
         assert_eq!(owner.get(&format!("/api/organizations/{org_id}/public-key")).await.json()["publicKey"], "newpub");
+    }
+
+    // --- Revoked and unconfirmed members ------------------------------------
+
+    const MEMBER_STATE: &str = "UPDATE user_organizations SET atype = $2, status = $3, revoked = $4 WHERE user_uuid = $1";
+
+    #[tokio::test]
+    async fn a_revoked_owner_is_no_other_owner() {
+        let owner = TestClient::register_and_login().await;
+        let second = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Owners").await["id"].as_str().unwrap().to_string();
+        let second_id = owner.add_org_member(&org_id, &second).await;
+        let owner_id = owner.user_id.unwrap();
+        owner.sql(MEMBER_STATE, &[&second_id, &0, &2, &true]).await;
+
+        let org = format!("/api/organizations/{org_id}");
+        owner.post(&format!("{org}/leave"), json!({})).await.assert_status(400);
+        let demote = json!({ "type": 2, "accessAll": true, "collections": [], "groups": [] });
+        owner.put(&format!("{org}/users/{owner_id}"), demote).await.assert_status(400);
+        owner.delete(&format!("{org}/users/{owner_id}")).await.assert_status(400);
+
+        // The revoked one is not needed, and can be removed
+        owner.delete(&format!("{org}/users/{second_id}")).await.assert_ok();
+        owner.get(&org).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn revoked_members_get_neither_the_organization_nor_its_key() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Gone").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member(&org_id, &member).await;
+        let organizations = async || member.get("/api/sync").await.json()["profile"]["organizations"].as_array().unwrap().len();
+        assert_eq!(organizations().await, 1);
+        owner.put(&format!("/api/organizations/{org_id}/users/{member_id}/revoke"), json!({})).await.assert_ok();
+        assert_eq!(organizations().await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_members_enroll_for_account_recovery() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Enroll").await["id"].as_str().unwrap().to_string();
+        let member_id = owner.add_org_member(&org_id, &member).await;
+        owner.sql(MEMBER_STATE, &[&member_id, &2, &1, &false]).await;
+        let url = format!("/api/organizations/{org_id}/users/{member_id}/reset-password-enrollment");
+        let body = json!({ "resetPasswordKey": "4.key", "masterPasswordHash": member.master_password_hash });
+        let refused = member.put(&url, body).await;
+        refused.assert_status(400);
+        assert!(refused.body.contains("isn't member"), "{}", refused.body);
+    }
+
+    #[tokio::test]
+    async fn managers_only_change_collections_they_manage() {
+        let owner = TestClient::register_and_login().await;
+        let manager = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Managed").await["id"].as_str().unwrap().to_string();
+        let managed = owner.create_org_collection(&org_id, "2.managed|mac").await;
+        let readable = owner.create_org_collection(&org_id, "2.readable|mac").await;
+        let writable = owner.create_org_collection(&org_id, "2.writable|mac").await;
+        let user = manager.user_id.unwrap();
+        owner.add_org_member_scoped(&org_id, &manager, &[(&managed, false, false)]).await;
+        let access = |id: &str, read_only: bool, manage: bool| json!({ "id": id, "readOnly": read_only, "hidePasswords": false, "manage": manage });
+        let collections = [access(&managed, false, true), access(&readable, true, false), access(&writable, false, false)];
+        let member = json!({ "type": 3, "accessAll": false, "collections": collections, "groups": [] });
+        owner.put(&format!("/api/organizations/{org_id}/users/{user}"), member).await.assert_ok();
+        manager.sql("UPDATE user_organizations SET atype = 3, access_all = false WHERE user_uuid = $1", &[&user]).await;
+
+        let org = format!("/api/organizations/{org_id}/collections");
+        let rename = || json!({ "name": "2.renamed|mac", "groups": [], "users": [access(&user.to_string(), false, true)] });
+        for collection in [&readable, &writable] {
+            assert!(manager.put(&format!("{org}/{collection}"), rename()).await.status >= 400);
+            assert!(manager.put(&format!("{org}/{collection}/users"), json!([access(&user.to_string(), false, true)])).await.status >= 400);
+            assert!(manager.delete(&format!("{org}/{collection}")).await.status >= 400);
+            assert!(manager.delete_json(&org, json!({ "ids": [collection], "organizationId": org_id })).await.status >= 400);
+            assert!(manager.delete(&format!("{org}/{collection}/user/{user}")).await.status >= 400);
+        }
+        assert_eq!(owner.get(&org).await.json()["data"].as_array().unwrap().iter().filter(|c| c["name"] == "2.renamed|mac").count(), 0);
+        manager.put(&format!("{org}/{managed}"), rename()).await.assert_ok();
+        manager.delete(&format!("{org}/{managed}")).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn directory_import_keeps_the_rules_of_member_removal() {
+        let owner = TestClient::register_and_login().await;
+        let admin = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Directory").await["id"].as_str().unwrap().to_string();
+        let admin_id = owner.add_org_member(&org_id, &admin).await;
+        let member_id = owner.add_org_member(&org_id, &member).await;
+        owner.sql(MEMBER_STATE, &[&admin_id, &1, &2, &false]).await;
+
+        let import = |email: &str, deleted: bool| {
+            json!({
+                "groups": [],
+                "users": [{ "email": email, "externalId": "x", "deleted": deleted }],
+                "overwriteExisting": !deleted,
+            })
+        };
+        let url = format!("/api/organizations/{org_id}/import");
+        admin.post(&url, import(&owner.email, true)).await.assert_status(400);
+        owner.get(&format!("/api/organizations/{org_id}")).await.assert_ok();
+
+        // The directory may write addresses in another case
+        admin.post(&url, import(&member.email.to_uppercase(), false)).await.assert_ok();
+        owner.get(&format!("/api/organizations/{org_id}/users/{member_id}")).await.assert_ok();
+        admin.post(&url, import(&member.email, true)).await.assert_ok();
+        owner.get(&format!("/api/organizations/{org_id}/users/{member_id}")).await.assert_status(400);
+    }
+
+    #[tokio::test]
+    async fn invitations_are_accepted_by_the_invited_account() {
+        let owner = TestClient::register_and_login().await;
+        let invited = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Invited").await["id"].as_str().unwrap().to_string();
+        let user = owner.add_org_member(&org_id, &invited).await;
+        owner.sql(MEMBER_STATE, &[&user, &2, &0, &false]).await;
+
+        let claims = crate::auth::generate_invite_claims(user, invited.email.clone(), Some(org_id.parse().unwrap()), Some(owner.email.clone()));
+        let body = json!({ "token": crate::auth::encode_jwt(&claims) });
+        let url = format!("/api/organizations/{org_id}/users/{user}/accept");
+        TestClient::new().await.post(&url, body.clone()).await.assert_status(401);
+        TestClient::register_and_login().await.post(&url, body.clone()).await.assert_status(400);
+        invited.post(&url, body).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn organization_import_ignores_the_organization_of_the_export() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Target").await["id"].as_str().unwrap().to_string();
+        let body = json!({
+            "collections": [{ "name": "2.col|mac" }],
+            "ciphers": [{ "type": 1, "name": "2.no-org|mac", "login": {} }],
+            "collectionRelationships": [{ "key": 0, "value": 0 }],
+        });
+        owner.post(&format!("/api/ciphers/import-organization?organizationId={org_id}"), body).await.assert_ok();
+        let sync = owner.get("/api/sync").await.json();
+        let item = sync["ciphers"].as_array().unwrap().iter().find(|c| c["name"] == "2.no-org|mac").expect("imported item");
+        assert_eq!(item["organizationId"], org_id);
     }
 }

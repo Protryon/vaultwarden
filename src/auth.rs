@@ -10,7 +10,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::CONFIG;
-use crate::db::{Collection, Conn, DB, Device, User, UserOrgStatus, UserOrgType, UserOrganization, UserStampException};
+use crate::db::{Conn, DB, Device, User, UserOrgStatus, UserOrgType, UserOrganization, UserStampException};
 
 const JWT_ALGORITHM: Algorithm = Algorithm::RS256;
 
@@ -656,7 +656,7 @@ impl<'a> FromRequestParts<'a> for ManagerHeaders {
         let Some(col_id) = get_col_id(req).await else {
             err!("Error getting the collection id");
         };
-        if Collection::find_by_uuid_and_user(&conn, col_id, headers.user.uuid).await?.is_none_or(|c| c.organization_uuid != headers.org_id) {
+        if !headers.org_user.may_manage_collection(&conn, col_id).await? {
             err!("Collection not found");
         }
         Ok(Self {
@@ -684,8 +684,6 @@ impl From<ManagerHeaders> for Headers {
 pub struct ManagerHeadersLoose {
     pub device: Device,
     pub user: User,
-    // Carried over from OrgHeaders for handlers that need the membership; none do today.
-    #[allow(dead_code)]
     pub org_user: UserOrganization,
     pub org_user_type: UserOrgType,
     pub ip: IpAddr,
@@ -723,7 +721,7 @@ impl From<ManagerHeadersLoose> for Headers {
 impl ManagerHeaders {
     pub async fn from_loose(h: ManagerHeadersLoose, collections: &[Uuid], conn: &Conn) -> Result<ManagerHeaders> {
         for col_id in collections {
-            if Collection::find_by_uuid_and_user(conn, *col_id, h.user.uuid).await?.is_none_or(|c| c.organization_uuid != h.org_id) {
+            if !h.org_user.may_manage_collection(conn, *col_id).await? {
                 err!("Collection not found");
             }
         }

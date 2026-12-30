@@ -618,7 +618,7 @@ async fn update_user_org_type(token: AdminToken, data: Json<UserOrgTypeData>) ->
 
     let new_type = data.user_type;
 
-    if user_to_edit.atype == UserOrgType::Owner && new_type != UserOrgType::Owner {
+    if user_to_edit.is_active_owner() && new_type != UserOrgType::Owner {
         // Removing owner permission, check that there is at least one other confirmed owner
         if UserOrganization::count_confirmed_by_org_and_type(&conn, data.org_uuid, UserOrgType::Owner).await? <= 1 {
             err!("Can't change the type of the last owner")
