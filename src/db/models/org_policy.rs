@@ -132,6 +132,7 @@ impl OrganizationPolicy {
         )
         .await
         .ise()?;
+        crate::db::Organization::flag_revision(conn, self.organization_uuid).await?;
         Ok(())
     }
 

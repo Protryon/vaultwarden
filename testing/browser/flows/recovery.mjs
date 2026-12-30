@@ -30,11 +30,18 @@ await step('restrict Sends with a policy', async () => {
   await dialog(page)
     .getByLabel(/always show member/i)
     .check({ force: true });
+  // The open tab of the member has to hear of it
+  const heard = member.page.waitForResponse(
+    async (response) =>
+      response.url().includes('/api/sync') && (await response.json()).policies.some((policy) => policy.type === 21 && policy.enabled),
+  );
+  heard.catch(() => {});
   await button(dialog(page), /^save/i).click();
   await poll('the policy', async () => {
     const policy = await org.api('/policies/21');
     return policy.enabled && policy.data.disableHideEmail;
   });
+  await heard;
   await closeDialogs(page);
 });
 await enrollInRecovery(owner, org, member);

@@ -2332,4 +2332,54 @@ mod tests {
         let client = TestClient::register_and_login().await;
         client.post("/api/accounts/key", json!({})).await.assert_status(404);
     }
+
+    /// Clients skip the sync if the date is not newer, so whatever a sync contains has to move it
+    #[tokio::test]
+    async fn changes_move_the_revision_date() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let org = format!("/api/organizations/{org_id}");
+        let collection = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let user = owner.add_org_member_scoped(&org_id, &member, &[]).await;
+        let item = member.create_login_cipher("2.item|mac").await["id"].as_str().unwrap().to_string();
+        let group = json!({ "name": "G", "accessAll": false, "collections": [], "users": [] });
+        let group = owner.post(&format!("{org}/groups"), group).await.json()["id"].as_str().unwrap().to_string();
+        let folder = member.create_folder("2.folder|mac").await;
+        let access = json!([{ "id": user, "readOnly": false, "hidePasswords": false, "manage": false }]);
+
+        let changes = [
+            (&member, "POST", "/api/folders".to_string(), json!({ "name": "2.other|mac" })),
+            (&member, "PUT", format!("/api/folders/{folder}"), json!({ "name": "2.renamed|mac" })),
+            (&member, "DELETE", format!("/api/folders/{folder}"), json!(null)),
+            (&member, "PUT", format!("/api/ciphers/{item}/partial"), json!({ "folderId": null, "favorite": true })),
+            (&member, "PUT", format!("/api/ciphers/{item}/archive"), json!(null)),
+            (&member, "PUT", "/api/accounts/profile".to_string(), json!({ "name": "New name" })),
+            (&member, "PUT", "/api/settings/domains".to_string(), json!({ "equivalentDomains": [["a.example", "b.example"]] })),
+            (&owner, "PUT", format!("{org}/collections/{collection}/users"), access),
+            (&owner, "PUT", format!("{org}/collections/{collection}/users"), json!([])),
+            (&owner, "PUT", format!("{org}/groups/{group}/users"), json!([user])),
+            (&owner, "PUT", format!("{org}/groups/{group}/users"), json!([])),
+            (&owner, "PUT", format!("{org}/policies/1"), json!({ "type": 1, "enabled": true, "data": null })),
+            (&owner, "PUT", format!("{org}/users/{user}/revoke"), json!({})),
+            (&owner, "PUT", format!("{org}/users/{user}/restore"), json!({})),
+            (&owner, "DELETE", format!("{org}/users/{user}"), json!(null)),
+        ];
+        let date = async || member.get("/api/accounts/revision-date").await.json().as_i64().unwrap();
+        let mut unnoticed = Vec::new();
+        for (client, method, path, body) in changes {
+            let before = date().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let resp = match method {
+                "POST" => client.post(&path, body).await,
+                "PUT" => client.put(&path, body).await,
+                _ => client.delete(&path).await,
+            };
+            assert!((200..300).contains(&resp.status), "{method} {path}: {} {}", resp.status, resp.body);
+            if date().await <= before {
+                unnoticed.push(format!("{method} {path}"));
+            }
+        }
+        assert!(unnoticed.is_empty(), "{unnoticed:#?}");
+    }
 }

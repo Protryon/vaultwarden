@@ -1905,6 +1905,14 @@ async fn put_policy(
 
     conn.commit().await?;
 
+    // Bitwarden has a push of its own for policies. This one is known to older clients as well.
+    let conn = DB.get().await.ise()?;
+    for member in UserOrganization::find_by_org(&conn, org_uuid).await?.into_iter().filter(|m| m.has_status(UserOrgStatus::Confirmed)) {
+        if let Some(user) = User::get(&conn, member.user_uuid).await? {
+            ws_users().send_user_update(UpdateType::SyncVault, &conn, &user).await?;
+        }
+    }
+
     Ok(Json(policy.to_json()))
 }
 

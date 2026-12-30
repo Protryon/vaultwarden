@@ -560,6 +560,11 @@ impl Cipher {
     pub async fn purge_trash(conn: &Conn) -> Result<()> {
         if let Some(auto_delete_days) = CONFIG.settings.trash_auto_delete_days {
             let oldest = Utc::now() - Duration::days(auto_delete_days);
+            let affected = r"
+            UPDATE user_revisions SET updated_at = now() WHERE uuid IN (
+                SELECT uca.user_uuid FROM user_cipher_auth uca INNER JOIN ciphers c ON c.uuid = uca.cipher_uuid WHERE c.deleted_at < $1
+            )";
+            conn.execute(affected, &[&oldest]).await.ise()?;
             conn.execute(r"DELETE FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < $1", &[&oldest]).await.ise()?;
         }
         Ok(())

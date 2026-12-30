@@ -133,11 +133,9 @@ change — re-anchor before acting.
 
 ## Events + Notifications / Push + Sync
 
-- **[MED] E3 — `UpdateType`/PushType truncated at 16.** Missing 17–27, notably `Notification=20`
-  / `NotificationStatus=21` (notification center), `RefreshSecurityTasks=22`, `PolicyChanged=25`,
-  `SyncOrganizations=17`. Clients get no live pushes for these; only picked up on next full
-  sync. Ours: [notifications/mod.rs:560](src/api/notifications/mod.rs#L560). **dani: partial**
-  (documents 17–22 as commented placeholders; neither implements).
+- **[LOW] E3 — No pushes above type 16.** BW has 17–30, mostly for features that we don't have (notification
+  center, security tasks, billing). For a changed policy we send `SyncVault` instead of `PolicyChanged` (25).
+  **dani: no**.
 - **[LOW] E5 — Event items omit `object:"event"` and optional ids** (`installationId`,
   `systemUser`, `domainName`, `sendId`, `secretId`, …). List wrapper sets `object:"list"` but
   items lack per-item `object`. Ours: [event.rs:171](src/db/models/event.rs#L171). **dani: no**.

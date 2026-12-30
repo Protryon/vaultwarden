@@ -333,10 +333,14 @@ impl User {
         Ok(conn.query_one(r"SELECT coalesce(updated_at, now()) FROM user_revisions WHERE uuid = $1", &[&self.uuid]).await.ise()?.get(0))
     }
 
+    /// Clients only sync when this date is newer than their last sync.
     pub async fn flag_revision_for(conn: &Conn, uuid: Uuid) -> Result<()> {
-        conn.execute(r"INSERT INTO user_revisions (uuid, updated_at) VALUES ($1, now()) ON CONFLICT (uuid) DO UPDATE SET uuid = EXCLUDED.uuid", &[&uuid])
-            .await
-            .ise()?;
+        conn.execute(
+            r"INSERT INTO user_revisions (uuid, updated_at) VALUES ($1, now()) ON CONFLICT (uuid) DO UPDATE SET updated_at = EXCLUDED.updated_at",
+            &[&uuid],
+        )
+        .await
+        .ise()?;
         Ok(())
     }
 
