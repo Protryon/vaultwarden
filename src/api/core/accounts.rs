@@ -1264,7 +1264,7 @@ pub async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>) -> Re
     if claims.sub != user.uuid.to_string() {
         err!("Invalid claim");
     }
-    user.delete(&conn).await?;
+    user.delete(&conn).await?.remove().await;
     Ok(())
 }
 
@@ -1275,7 +1275,7 @@ pub async fn delete_account(headers: Headers, data: Json<PasswordData>) -> Resul
     user.check_valid_password_data(&data)?;
     let conn = DB.get().await.ise()?;
 
-    user.delete(&conn).await?;
+    user.delete(&conn).await?.remove().await;
     Ok(())
 }
 
@@ -1991,6 +1991,9 @@ mod tests {
         let login = client.post_form("/identity/connect/token", &form).await;
         login.assert_ok();
         assert!(login.json()["access_token"].as_str().is_some(), "auth-request login should yield a token: {}", login.body);
+
+        // The approval was for this login only
+        client.post_form("/identity/connect/token", &form).await.assert_status(400);
     }
 
     #[tokio::test]
@@ -2391,5 +2394,45 @@ mod tests {
             }
         }
         assert!(unnoticed.is_empty(), "{unnoticed:#?}");
+    }
+
+    #[tokio::test]
+    async fn new_security_stamp_needs_the_password() {
+        let client = TestClient::register_and_login().await;
+        for body in [json!({}), json!({ "masterPasswordHash": null }), json!({ "masterPasswordHash": "wrong" })] {
+            client.post("/api/accounts/security-stamp", body).await.assert_status(400);
+        }
+        client.get("/api/accounts/profile").await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn kdf_settings_have_to_make_sense() {
+        let client = TestClient::register_and_login().await;
+        let kdf = |atype: i32, iterations: i32, memory: Option<i32>, parallelism: Option<i32>| json!({ "kdf": atype, "kdfIterations": iterations, "kdfMemory": memory, "kdfParallelism": parallelism });
+        let with = |mut base: serde_json::Value, more: &serde_json::Value| {
+            base.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            base
+        };
+        let bad = [
+            kdf(0, 99_999, None, None),
+            kdf(1, 0, Some(64), Some(4)),
+            kdf(1, 3, None, Some(4)),
+            kdf(1, 3, Some(64), None),
+            kdf(1, 3, Some(8), Some(4)),
+            kdf(1, 3, Some(64), Some(17)),
+            kdf(2, 600_000, None, None),
+        ];
+        for settings in &bad {
+            let new = TestClient::new().await;
+            let body = json!({ "email": new.email, "key": "2.k|mac", "masterPasswordHash": "hash" });
+            new.post("/identity/accounts/register", with(body, settings)).await.assert_status(400);
+            let body = json!({ "masterPasswordHash": client.master_password_hash, "newMasterPasswordHash": "new", "key": "2.new|mac" });
+            client.post("/api/accounts/kdf", with(body, settings)).await.assert_status(400);
+        }
+        let new = TestClient::new().await;
+        let body = json!({ "email": new.email, "key": "2.k|mac", "masterPasswordHash": "hash" });
+        new.post("/identity/accounts/register", with(body, &kdf(1, 3, Some(64), Some(4)))).await.assert_ok();
+        let prelogin = new.post("/identity/accounts/prelogin", json!({ "email": new.email })).await.json();
+        assert_eq!((&prelogin["kdf"], &prelogin["kdfMemory"], &prelogin["kdfParallelism"]), (&json!(1), &json!(64), &json!(4)));
     }
 }

@@ -279,8 +279,9 @@ async fn delete_organization(Path(org_uuid): Path<Uuid>, headers: OrgOwnerHeader
 
     match Organization::get(&conn, org_uuid).await? {
         None => err!("Organization not found"),
-        Some(org) => org.delete(&conn).await,
+        Some(org) => org.delete(&conn).await?.remove().await,
     }
+    Ok(())
 }
 
 async fn leave_organization(Path(org_uuid): Path<Uuid>, headers: Headers) -> Result<()> {
@@ -3047,8 +3048,7 @@ async fn get_org_export(Path(org_uuid): Path<Uuid>, headers: OrgAdminHeaders) ->
     // https://github.com/bitwarden/server/blob/9ca93381ce416454734418c3a9f99ab49747f1b6/src/Api/Controllers/OrganizationExportController.cs#L44
     let use_list_response_model = if let Some(client_version) = headers.client_version {
         let ver_match = VersionReq::parse("<2023.1.0").unwrap();
-        let client_version = Version::parse(&client_version).unwrap();
-        ver_match.matches(&client_version)
+        Version::parse(&client_version).is_ok_and(|version| ver_match.matches(&version))
     } else {
         false
     };

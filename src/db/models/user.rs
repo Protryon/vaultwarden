@@ -14,11 +14,11 @@ use crate::db::TwoFactor;
 use crate::util::format_date;
 use uuid::Uuid;
 
-use super::Device;
 use super::Invitation;
 use super::UserOrgStatus;
 use super::UserOrgType;
 use super::UserOrganization;
+use super::{DeletedFiles, Device};
 
 #[derive(Debug)]
 pub struct User {
@@ -562,7 +562,7 @@ impl User {
         Ok(())
     }
 
-    pub async fn delete(&self, conn: &Conn) -> Result<()> {
+    pub async fn delete(&self, conn: &Conn) -> Result<DeletedFiles> {
         for user_org in UserOrganization::find_by_user_with_status(conn, self.uuid, UserOrgStatus::Confirmed).await.ise()? {
             if user_org.atype == UserOrgType::Owner
                 && UserOrganization::count_confirmed_by_org_and_type(conn, user_org.organization_uuid, UserOrgType::Owner).await.ise()? <= 1
@@ -571,8 +571,10 @@ impl User {
             }
         }
         Invitation::take(conn, &self.email).await.ise()?; // Delete invitation if any
+        let ciphers = conn.query(r"SELECT uuid FROM ciphers WHERE user_uuid = $1", &[&self.uuid]).await.ise()?;
+        let sends = conn.query(r"SELECT uuid FROM sends WHERE user_uuid = $1", &[&self.uuid]).await.ise()?;
         conn.execute(r"DELETE FROM users WHERE uuid = $1", &[&self.uuid]).await.ise()?;
-        Ok(())
+        Ok(DeletedFiles::of_ciphers(ciphers.into_iter().map(|row| row.get(0))).and(DeletedFiles::of_sends(sends.into_iter().map(|row| row.get(0)))))
     }
 
     pub async fn get(conn: &Conn, uuid: Uuid) -> Result<Option<Self>> {
@@ -628,6 +630,34 @@ mod tests {
             user.save(db.conn()).await.unwrap();
             let reloaded = User::get(db.conn(), user.uuid).await.unwrap().expect("user exists");
             assert!(!reloaded.force_password_reset);
+        })
+        .await;
+    }
+
+    /// A slow request must not put the key of before a rotation back.
+    #[tokio::test]
+    async fn stale_save_does_not_undo_a_new_key() {
+        run_db_test(async |db| {
+            let mut user = User::new("stale@example.test".to_string());
+            user.akey = "old".into();
+            user.save(db.conn()).await.unwrap();
+            let load = async || User::get(db.conn(), user.uuid).await.unwrap().unwrap();
+
+            let mut stale = load().await;
+            let mut current = load().await;
+            current.set_password("new", Some("new".into()), true, None, db.conn()).await.unwrap();
+            current.save(db.conn()).await.unwrap();
+
+            stale.name = "Renamed".into();
+            assert!(stale.save(db.conn()).await.is_err());
+            let stored = load().await;
+            assert_eq!(stored.akey, "new");
+            assert!(stored.check_valid_password("new"));
+
+            // The one that made the change can go on
+            current.name = "Renamed".into();
+            current.save(db.conn()).await.unwrap();
+            assert_eq!(load().await.name, "Renamed");
         })
         .await;
     }

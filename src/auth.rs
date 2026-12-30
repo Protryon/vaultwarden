@@ -29,6 +29,7 @@ static JWT_ORG_API_KEY_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|api.organ
 static JWT_REGISTER_VERIFY_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|registerverify", CONFIG.settings.public));
 static JWT_2FA_USER_VERIFICATION_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|2fauserverification", CONFIG.settings.public));
 
+static JWT_FILE_DOWNLOAD_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|file_download", CONFIG.settings.public));
 static JWT_2FA_REMEMBER_ISSUER: Lazy<String> = Lazy::new(|| format!("{}|2faremember", CONFIG.settings.public));
 
 static PRIVATE_RSA_KEY: Lazy<EncodingKey> = Lazy::new(|| {
@@ -109,6 +110,10 @@ pub fn decode_register_verify(token: &str) -> Result<RegisterVerifyJwtClaims> {
 
 pub fn decode_2fa_user_verification(token: &str) -> Result<TwoFactorUserVerificationJwtClaims> {
     decode_jwt(token, JWT_2FA_USER_VERIFICATION_ISSUER.to_string())
+}
+
+pub fn decode_file_download(token: &str) -> Result<BasicJwtClaims> {
+    decode_jwt(token, JWT_FILE_DOWNLOAD_ISSUER.to_string())
 }
 
 pub fn decode_2fa_remember(token: &str) -> Result<TwoFactorRememberJwtClaims> {
@@ -347,6 +352,17 @@ pub fn generate_send_claims(send_id: Uuid, file_id: Uuid) -> BasicJwtClaims {
         exp: (time_now + Duration::minutes(2)).timestamp(),
         iss: JWT_SEND_ISSUER.to_string(),
         sub: format!("{send_id}/{file_id}"),
+    }
+}
+
+/// Opens one attachment, see `Attachment::get_url`.
+pub fn generate_file_download_claims(cipher_id: Uuid, attachment_id: Uuid) -> BasicJwtClaims {
+    let time_now = Utc::now();
+    BasicJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: (time_now + Duration::minutes(5)).timestamp(),
+        iss: JWT_FILE_DOWNLOAD_ISSUER.to_string(),
+        sub: format!("{cipher_id}/{attachment_id}"),
     }
 }
 

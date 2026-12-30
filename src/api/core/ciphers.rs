@@ -19,10 +19,10 @@ use crate::{
         OrgPolicyType, OrganizationPolicy, RepromptType, UserOrgStatus, UserOrgType, UserOrganization, is_blob_encrypted,
     },
     events::log_event,
-    util::{AutoTxn, deserialize_blank_as_none, json_list},
+    util::{AutoTxn, deserialize_blank_as_none, json_list, replace_file},
 };
 
-use super::{GlobalDomainQuery, folders::FolderData};
+use super::{GlobalDomainQuery, folders::FolderData, sends::SIZE_525_MB};
 
 pub fn route(router: Router) -> Router {
     router
@@ -419,11 +419,14 @@ pub async fn apply_cipher_content(cipher: &mut Cipher, mut data: CipherData, con
     // Also, upstream only retrieves keys they actually want to store, and thus skip the 'Response' key.
     // We do not mind which data is in it, the keep our model more flexible when there are upstream changes.
     // But, we at least know we do not need to store and return this specific key.
-    fn _clean_cipher_data(mut json_data: Vec<Value>) -> Vec<Value> {
-        json_data.iter_mut().for_each(|ref mut f| {
-            f.as_object_mut().unwrap().remove("response");
-        });
-        json_data
+    fn _clean_cipher_data(mut json_data: Vec<Value>) -> Result<Vec<Value>> {
+        for value in &mut json_data {
+            let Some(object) = value.as_object_mut() else {
+                err!("Invalid cipher data");
+            };
+            object.remove("response");
+        }
+        Ok(json_data)
     }
 
     if let Some(blob) = data.blob() {
@@ -474,13 +477,13 @@ pub async fn apply_cipher_content(cipher: &mut Cipher, mut data: CipherData, con
     type_data.as_object_mut().unwrap().remove("response");
     // Remove the 'Response' key from every Uri.
     if type_data["uris"].is_array() {
-        type_data["uris"] = Value::Array(_clean_cipher_data(type_data["uris"].as_array().unwrap().clone()));
+        type_data["uris"] = Value::Array(_clean_cipher_data(type_data["uris"].as_array().unwrap().clone())?);
     }
 
     cipher.key = data.key;
     cipher.name = data.name.unwrap_or_default();
     cipher.notes = data.notes;
-    cipher.fields = data.fields.map(_clean_cipher_data);
+    cipher.fields = data.fields.map(_clean_cipher_data).transpose()?;
     cipher.data = type_data;
     cipher.password_history = data.password_history.map(serde_json::from_value).transpose().ise()?.unwrap_or_default();
     cipher.reprompt = data.reprompt;
@@ -1007,6 +1010,36 @@ pub enum FileUploadType {
     // Azure = 1, // only used upstream
 }
 
+/// Refuses a file that is larger than anything the clients send, or than what is left of the quota.
+/// `size_adjust` is the part of the usage that the file replaces.
+async fn check_attachment_space(conn: &Conn, cipher: &Cipher, size: u64, size_adjust: i64) -> Result<()> {
+    let (limit_kb, used) = if let Some(user_uuid) = cipher.user_uuid {
+        (CONFIG.settings.user_attachment_limit, Attachment::size_count_by_user(conn, user_uuid).await?.0)
+    } else if let Some(org_uuid) = cipher.organization_uuid {
+        (CONFIG.settings.org_attachment_limit, Attachment::size_count_by_organization(conn, org_uuid).await?.0)
+    } else {
+        err!("Cipher is neither owned by a user nor an organization");
+    };
+
+    if size > SIZE_525_MB {
+        err!("Max file size is 525 MB.")
+    }
+    match limit_kb {
+        Some(0) => err!("Attachments are disabled"),
+        Some(limit_kb) => {
+            let left = (limit_kb * 1024) - used + size_adjust;
+            if left <= 0 {
+                err!("Attachment storage limit reached! Delete some attachments to free up space")
+            }
+            if size > left as u64 {
+                err!("Attachment storage limit exceeded with this file");
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 /// v2 API for creating an attachment associated with a cipher.
 /// This redirects the client to the API it should use to upload the attachment.
 /// For upstream's cloud-hosted service, it's an Azure object storage API.
@@ -1020,6 +1053,10 @@ pub async fn post_attachment_v2(Path(uuid): Path<Uuid>, headers: Headers, data: 
 
     let attachment_id = Uuid::new_v4();
     let data: AttachmentRequestData = data.0;
+    let Ok(size) = u64::try_from(data.file_size) else {
+        err!("Attachment size can't be negative")
+    };
+    check_attachment_space(&conn, &cipher, size, 0).await?;
     let attachment = Attachment::new(attachment_id, cipher.uuid, data.file_name, data.file_size, Some(data.key));
     attachment.save(&conn).await?;
 
@@ -1099,40 +1136,11 @@ async fn save_attachment(mut attachment: Option<Attachment>, cipher_uuid: Uuid, 
         None => 0,                         // Legacy API
         Some(a) => i64::from(a.file_size), // v2 API
     };
-
-    let size_limit = if let Some(user_uuid) = cipher.user_uuid {
-        match CONFIG.settings.user_attachment_limit {
-            Some(0) => err!("Attachments are disabled"),
-            Some(limit_kb) => {
-                let left = (limit_kb * 1024) - Attachment::size_count_by_user(conn, user_uuid).await?.0 + size_adjust;
-                if left <= 0 {
-                    err!("Attachment storage limit reached! Delete some attachments to free up space")
-                }
-                Some(left as u64)
-            }
-            None => None,
-        }
-    } else if let Some(org_uuid) = cipher.organization_uuid {
-        match CONFIG.settings.org_attachment_limit {
-            Some(0) => err!("Attachments are disabled"),
-            Some(limit_kb) => {
-                let left = (limit_kb * 1024) - Attachment::size_count_by_organization(conn, org_uuid).await?.0 + size_adjust;
-                if left <= 0 {
-                    err!("Attachment storage limit reached! Delete some attachments to free up space")
-                }
-                Some(left as u64)
-            }
-            None => None,
-        }
-    } else {
-        err!("Cipher is neither owned by a user nor an organization");
+    let size = data.data.len();
+    check_attachment_space(conn, &cipher, size as u64, size_adjust).await?;
+    let Ok(size) = i32::try_from(size) else {
+        err!("Max file size is 525 MB.")
     };
-
-    if let Some(size_limit) = size_limit
-        && data.data.len() as u64 > size_limit
-    {
-        err!("Attachment storage limit exceeded with this file");
-    }
 
     let file_id = match &attachment {
         Some(attachment) => attachment.uuid, // v2 API
@@ -1143,7 +1151,6 @@ async fn save_attachment(mut attachment: Option<Attachment>, cipher_uuid: Uuid, 
     let file_path = folder_path.join(file_id.to_string());
     tokio::fs::create_dir_all(&folder_path).await?;
 
-    let size = data.data.len() as i32;
     if let Some(attachment) = &mut attachment {
         // v2 API
 
@@ -1151,8 +1158,8 @@ async fn save_attachment(mut attachment: Option<Attachment>, cipher_uuid: Uuid, 
         // the client. Upstream allows +/- 1 MiB deviation from this
         // size, but it's not clear when or why this is needed.
         const LEEWAY: i32 = 1024 * 1024; // 1 MiB
-        let min_size = attachment.file_size - LEEWAY;
-        let max_size = attachment.file_size + LEEWAY;
+        let min_size = attachment.file_size.saturating_sub(LEEWAY);
+        let max_size = attachment.file_size.saturating_add(LEEWAY);
 
         if min_size <= size && size <= max_size {
             if size != attachment.file_size {
@@ -1161,7 +1168,11 @@ async fn save_attachment(mut attachment: Option<Attachment>, cipher_uuid: Uuid, 
                 attachment.save(conn).await?;
             }
         } else {
-            attachment.delete(conn).await?;
+            // The client gives up, so the reservation goes too, unless an earlier upload completed it.
+            // This request's own transaction is about to be rolled back.
+            if !tokio::fs::try_exists(&file_path).await? {
+                attachment.delete(&*DB.get().await.ise()?).await?;
+            }
 
             err!(format!("Attachment size mismatch (expected within [{min_size}, {max_size}], got {size})"));
         }
@@ -1179,7 +1190,7 @@ async fn save_attachment(mut attachment: Option<Attachment>, cipher_uuid: Uuid, 
         attachment.save(conn).await?;
     }
 
-    tokio::fs::write(&file_path, &data.data).await?;
+    replace_file(&file_path, &data.data).await?;
 
     let cipher2 = cipher.clone();
     let acting_device_uuid = headers.device.uuid;
@@ -1205,7 +1216,7 @@ async fn save_attachment(mut attachment: Option<Attachment>, cipher_uuid: Uuid, 
 /// with this one.
 pub async fn post_attachment_v2_data(mut conn: AutoTxn, Path(path): Path<AttachmentPath>, headers: Headers, data: Multipart) -> Result<()> {
     let data = UploadData::read(data).await?;
-    let attachment = match Attachment::get_with_cipher_and_user(&conn, path.attachment_id, path.uuid, headers.user.uuid).await? {
+    let attachment = match Attachment::get_with_cipher_and_user_writable(&conn, path.attachment_id, path.uuid, headers.user.uuid).await? {
         Some(attachment) => Some(attachment),
         None => err!("Attachment doesn't exist"),
     };
@@ -1413,6 +1424,7 @@ pub async fn delete_all(conn: AutoTxn, Query(organization): Query<OrganizationId
 
     user.check_valid_password_data(&data)?;
 
+    let files;
     match organization.organization_id {
         Some(org_id) => {
             // Organization ID in query params, purging organization vault
@@ -1420,7 +1432,7 @@ pub async fn delete_all(conn: AutoTxn, Query(organization): Query<OrganizationId
                 None => err!("You don't have permission to purge the organization vault"),
                 Some(user_org) => {
                     if user_org.atype == UserOrgType::Owner && user_org.has_status(UserOrgStatus::Confirmed) {
-                        Cipher::delete_all_by_organization(&conn, org_id).await?;
+                        files = Cipher::delete_all_by_organization(&conn, org_id).await?;
                         ws_users().send_user_update(UpdateType::SyncVault, &conn, &user).await?;
 
                         log_event(EventType::OrganizationPurgedVault, org_id, org_id, user.uuid, headers.device.atype, Utc::now(), headers.ip, &conn).await?;
@@ -1434,7 +1446,7 @@ pub async fn delete_all(conn: AutoTxn, Query(organization): Query<OrganizationId
             // No organization ID in query params, purging user vault
             // Delete ciphers and their attachments
 
-            Cipher::delete_owned_by_user(&conn, user.uuid).await?;
+            files = Cipher::delete_owned_by_user(&conn, user.uuid).await?;
 
             Folder::delete_by_user(&conn, user.uuid).await?;
 
@@ -1442,6 +1454,7 @@ pub async fn delete_all(conn: AutoTxn, Query(organization): Query<OrganizationId
         }
     }
     conn.commit().await?;
+    files.remove().await;
     Ok(())
 }
 
@@ -1456,7 +1469,10 @@ async fn _delete_cipher_by_uuid(uuid: Uuid, headers: &Headers, conn: &mut AutoTx
         cipher.save(conn).await?;
         UpdateType::SyncCipherUpdate
     } else {
-        cipher.delete(conn).await?;
+        let files = cipher.delete(conn).await?;
+        conn.defer(move || {
+            tokio::spawn(files.remove());
+        });
         UpdateType::SyncCipherDelete
     };
 
@@ -1534,6 +1550,9 @@ async fn _delete_cipher_attachment_by_id(uuid: Uuid, attachment_id: Uuid, header
 
     // Delete attachment
     attachment.delete(conn).await?;
+    conn.defer(move || {
+        tokio::spawn(async move { attachment.delete_file().await });
+    });
     if let Some(org_uuid) = cipher.organization_uuid {
         log_event(EventType::CipherAttachmentDeleted, cipher.uuid, org_uuid, headers.user.uuid, headers.device.atype, Utc::now(), headers.ip, conn).await?;
     }
@@ -2551,5 +2570,135 @@ mod tests {
         // And the owner can put it back into one
         owner.put(&format!("/api/ciphers/{id}/collections_v2"), json!({ "collectionIds": [other] })).await.assert_ok();
         assert!(listed(&member).await);
+    }
+
+    // --- Attachments --------------------------------------------------------
+
+    fn cipher_folder(id: &str) -> std::path::PathBuf {
+        crate::CONFIG.folders.attachments().join(id)
+    }
+
+    /// Uploads need a moment to disappear, as that happens after the response.
+    async fn assert_removed(path: &std::path::Path) {
+        for _ in 0..100 {
+            if !path.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{} is still there", path.display());
+    }
+
+    async fn attach(client: &TestClient, id: &str) -> serde_json::Value {
+        let parts = [("key", None, &b"2.attkey|mac"[..]), ("data", Some("2.file|mac"), &b"content"[..])];
+        let response = client.post_multipart(&format!("/api/ciphers/{id}/attachment"), &parts).await;
+        response.assert_ok();
+        response.json()["attachments"][0].clone()
+    }
+
+    #[tokio::test]
+    async fn attachment_downloads_need_a_signed_link() {
+        let client = TestClient::register_and_login().await;
+        let id = client.create_login_cipher("2.item|mac").await["id"].as_str().unwrap().to_string();
+        let other = client.create_login_cipher("2.other|mac").await["id"].as_str().unwrap().to_string();
+        let attachment = attach(&client, &id).await;
+        let url = attachment["url"].as_str().unwrap();
+        let path = &url[url.find("/attachments/").unwrap()..];
+        let (bare, query) = path.split_once('?').expect("a token in the link");
+
+        let anyone = TestClient::new().await;
+        let file = anyone.get(path).await;
+        file.assert_ok();
+        assert_eq!(file.body, "content");
+        anyone.get(bare).await.assert_status(404);
+        anyone.get(&format!("{bare}?token=x.y.z")).await.assert_status(404);
+        let foreign = attach(&client, &other).await["url"].as_str().unwrap().to_string();
+        let foreign = &foreign[foreign.find("/attachments/").unwrap()..];
+        anyone.get(&format!("{}?{query}", foreign.split_once('?').unwrap().0)).await.assert_status(404);
+    }
+
+    #[tokio::test]
+    async fn announced_attachment_sizes_are_checked() {
+        let client = TestClient::register_and_login().await;
+        let id = client.create_login_cipher("2.item|mac").await["id"].as_str().unwrap().to_string();
+        let reserve = async |size: i64| {
+            let body = json!({ "key": "2.attkey|mac", "fileName": "2.file|mac", "fileSize": size });
+            client.post(&format!("/api/ciphers/{id}/attachment/v2"), body).await
+        };
+        for size in [-1, i64::from(i32::MIN), i64::from(i32::MAX), 550_502_401] {
+            reserve(size).await.assert_status(400);
+        }
+
+        // A file of another size ends the reservation
+        let attachment = reserve(3_000_000).await.json()["attachmentId"].as_str().unwrap().to_string();
+        let url = format!("/api/ciphers/{id}/attachment/{attachment}");
+        client.post_multipart(&url, &[("data", Some("2.file|mac"), b"short")]).await.assert_status(400);
+        assert!(client.get(&format!("/api/ciphers/{id}")).await.json()["attachments"].as_array().is_none_or(Vec::is_empty));
+
+        // But it leaves a finished upload alone
+        let attachment = reserve(5).await.json()["attachmentId"].as_str().unwrap().to_string();
+        let url = format!("/api/ciphers/{id}/attachment/{attachment}");
+        client.post_multipart(&url, &[("data", Some("2.file|mac"), b"short")]).await.assert_ok();
+        client.post_multipart(&url, &[("data", Some("2.file|mac"), &vec![0; 1024 * 1024 + 6])]).await.assert_status(400);
+        client.get(&url).await.assert_ok();
+        assert_eq!(std::fs::read(cipher_folder(&id).join(&attachment)).unwrap(), b"short");
+    }
+
+    #[tokio::test]
+    async fn read_only_members_cannot_upload() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Attach").await["id"].as_str().unwrap().to_string();
+        let col = owner.create_org_collection(&org_id, "2.col|mac").await;
+        owner.add_org_member_scoped(&org_id, &member, &[(&col, true, false)]).await;
+        let id = owner.create_org_cipher(&org_id, &col, "2.item|mac").await["id"].as_str().unwrap().to_string();
+        let attachment = attach(&owner, &id).await["id"].as_str().unwrap().to_string();
+        member.get(&format!("/api/ciphers/{id}/attachment/{attachment}")).await.assert_ok();
+        let parts = [("key", None, &b"2.attkey|mac"[..]), ("data", Some("2.file|mac"), &b"changed"[..])];
+        for path in ["attachment".to_string(), format!("attachment/{attachment}")] {
+            member.post_multipart(&format!("/api/ciphers/{id}/{path}"), &parts).await.assert_status(400);
+        }
+        assert_eq!(std::fs::read(cipher_folder(&id).join(&attachment)).unwrap(), b"content");
+    }
+
+    #[tokio::test]
+    async fn uploads_go_away_with_the_item() {
+        let client = TestClient::register_and_login().await;
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let id = client.create_login_cipher("2.item|mac").await["id"].as_str().unwrap().to_string();
+            attach(&client, &id).await;
+            assert!(cipher_folder(&id).exists());
+            ids.push(id);
+        }
+        // The trash keeps them
+        client.put(&format!("/api/ciphers/{}/delete", ids[0]), json!(null)).await.assert_ok();
+        client.delete(&format!("/api/ciphers/{}", ids[1])).await.assert_ok();
+        assert_removed(&cipher_folder(&ids[1])).await;
+        assert!(cipher_folder(&ids[0]).exists() && cipher_folder(&ids[2]).exists());
+
+        let attachment = client.get(&format!("/api/ciphers/{}", ids[2])).await.json()["attachments"][0]["id"].as_str().unwrap().to_string();
+        client.delete(&format!("/api/ciphers/{}/attachment/{attachment}", ids[2])).await.assert_ok();
+        assert_removed(&cipher_folder(&ids[2]).join(attachment)).await;
+
+        let org_id = client.create_org("Files").await["id"].as_str().unwrap().to_string();
+        let col = client.create_org_collection(&org_id, "2.col|mac").await;
+        let shared = client.create_org_cipher(&org_id, &col, "2.shared|mac").await["id"].as_str().unwrap().to_string();
+        attach(&client, &shared).await;
+        client.post("/api/ciphers/purge", json!({ "masterPasswordHash": client.master_password_hash })).await.assert_ok();
+        assert_removed(&cipher_folder(&ids[0])).await;
+        assert_removed(&cipher_folder(&ids[3])).await;
+        assert!(cipher_folder(&shared).exists());
+        client.delete_json(&format!("/api/organizations/{org_id}"), json!({ "masterPasswordHash": client.master_password_hash })).await.assert_ok();
+        assert_removed(&cipher_folder(&shared)).await;
+    }
+
+    #[tokio::test]
+    async fn odd_custom_fields_are_no_server_error() {
+        let client = TestClient::register_and_login().await;
+        for (uris, fields) in [(json!(["x"]), json!(null)), (json!([]), json!([1]))] {
+            let body = json!({ "type": 1, "name": "2.n|mac", "login": { "uris": uris }, "fields": fields });
+            client.post("/api/ciphers", body).await.assert_status(400);
+        }
     }
 }

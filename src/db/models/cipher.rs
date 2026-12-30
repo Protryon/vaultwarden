@@ -13,7 +13,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use tokio_postgres::{Row, types::Json};
 use uuid::Uuid;
 
-use super::{Archive, Attachment, Favorite, FolderCipher, Organization, User};
+use super::{Archive, Attachment, DeletedFiles, Favorite, FolderCipher, Organization, User};
 
 #[derive(Clone, Debug)]
 pub struct Cipher {
@@ -544,16 +544,16 @@ impl Cipher {
         Ok(())
     }
 
-    pub async fn delete(&self, conn: &Conn) -> Result<()> {
+    pub async fn delete(&self, conn: &Conn) -> Result<DeletedFiles> {
         Self::flag_revision(conn, self.uuid).await.ise()?;
         conn.execute(r"DELETE FROM ciphers WHERE uuid = $1", &[&self.uuid]).await.ise()?;
-        Ok(())
+        Ok(DeletedFiles::of_ciphers([self.uuid]))
     }
 
-    pub async fn delete_all_by_organization(conn: &Conn, organization_uuid: Uuid) -> Result<()> {
+    pub async fn delete_all_by_organization(conn: &Conn, organization_uuid: Uuid) -> Result<DeletedFiles> {
         Organization::flag_revision(conn, organization_uuid).await.ise()?;
-        conn.execute(r"DELETE FROM ciphers WHERE organization_uuid = $1", &[&organization_uuid]).await.ise()?;
-        Ok(())
+        let deleted = conn.query(r"DELETE FROM ciphers WHERE organization_uuid = $1 RETURNING uuid", &[&organization_uuid]).await.ise()?;
+        Ok(DeletedFiles::of_ciphers(deleted.into_iter().map(|row| row.get(0))))
     }
 
     /// Purge all ciphers that are old enough to be auto-deleted.
@@ -565,7 +565,8 @@ impl Cipher {
                 SELECT uca.user_uuid FROM user_cipher_auth uca INNER JOIN ciphers c ON c.uuid = uca.cipher_uuid WHERE c.deleted_at < $1
             )";
             conn.execute(affected, &[&oldest]).await.ise()?;
-            conn.execute(r"DELETE FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < $1", &[&oldest]).await.ise()?;
+            let deleted = conn.query(r"DELETE FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < $1 RETURNING uuid", &[&oldest]).await.ise()?;
+            DeletedFiles::of_ciphers(deleted.into_iter().map(|row| row.get(0))).remove().await;
         }
         Ok(())
     }
@@ -676,10 +677,11 @@ impl Cipher {
             .collect())
     }
 
-    pub async fn delete_owned_by_user(conn: &Conn, user_uuid: Uuid) -> Result<()> {
+    pub async fn delete_owned_by_user(conn: &Conn, user_uuid: Uuid) -> Result<DeletedFiles> {
         User::flag_revision_for(conn, user_uuid).await.ise()?;
-        conn.execute(r"DELETE FROM ciphers WHERE user_uuid = $1 AND organization_uuid IS NULL", &[&user_uuid]).await.ise()?;
-        Ok(())
+        let sql = r"DELETE FROM ciphers WHERE user_uuid = $1 AND organization_uuid IS NULL RETURNING uuid";
+        let deleted = conn.query(sql, &[&user_uuid]).await.ise()?;
+        Ok(DeletedFiles::of_ciphers(deleted.into_iter().map(|row| row.get(0))))
     }
 
     //TODO: owned semantics differ from find_owned_by_user in source, changed here

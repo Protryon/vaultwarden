@@ -14,13 +14,13 @@ use crate::{
     api::{Result, UpdateType, ws_users},
     auth::{ClientIp, Headers, SendAccessHeaders},
     db::{Attachment, Conn, DB, OrgPolicyType, OrganizationPolicy, Send, SendType},
-    util::AutoTxn,
+    util::{AutoTxn, replace_file},
 };
 
 const SEND_INACCESSIBLE_MSG: &str = "Send does not exist or is no longer available";
 
 // The max file size allowed by Bitwarden clients and add an extra 5% to avoid issues
-const SIZE_525_MB: u64 = 550_502_400;
+pub(super) const SIZE_525_MB: u64 = 550_502_400;
 
 pub fn route(router: Router) -> Router {
     router
@@ -158,6 +158,27 @@ fn create_send(data: SendData, user_uuid: Uuid) -> Result<Send> {
     Ok(send)
 }
 
+/// Send files may take what is left of the owner's quota for attachments.
+async fn check_send_file_size(conn: &Conn, user_uuid: Uuid, size: u64) -> Result<()> {
+    if size > SIZE_525_MB {
+        err!("Max file size is 525 MB.")
+    }
+    match CONFIG.settings.user_attachment_limit {
+        Some(0) => err!("File uploads are disabled"),
+        Some(limit_kb) => {
+            let left = (limit_kb * 1024) - Attachment::size_count_by_user(conn, user_uuid).await?.0;
+            if left <= 0 {
+                err!("Attachment storage limit reached! Delete some attachments to free up space")
+            }
+            if size > left as u64 {
+                err!("Attachment storage limit exceeded with this file");
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 async fn get_sends(headers: Headers) -> Result<Json<Value>> {
     let conn = DB.get().await.ise()?;
     let sends = Send::find_by_user(&conn, headers.user.uuid).await?;
@@ -280,18 +301,6 @@ async fn post_send_file(conn: AutoTxn, headers: Headers, data: Multipart) -> Res
 
     enforce_disable_hide_email_policy(&model, &headers, &conn).await?;
 
-    let size_limit = match CONFIG.settings.user_attachment_limit {
-        Some(0) => err!("File uploads are disabled"),
-        Some(limit_kb) => {
-            let left = (limit_kb * 1024) - Attachment::size_count_by_user(&conn, headers.user.uuid).await?.0;
-            if left <= 0 {
-                err!("Attachment storage limit reached! Delete some attachments to free up space")
-            }
-            std::cmp::Ord::max(left as u64, SIZE_525_MB)
-        }
-        None => SIZE_525_MB,
-    };
-
     let mut send = create_send(model, headers.user.uuid)?;
     OrganizationPolicy::check_send_controls(&conn, headers.user.uuid, &send).await?;
     if send.atype != SendType::File {
@@ -299,16 +308,14 @@ async fn post_send_file(conn: AutoTxn, headers: Headers, data: Multipart) -> Res
     }
 
     let size = data.len();
-    if size as u64 > size_limit {
-        err!("Attachment storage limit exceeded with this file");
-    }
+    check_send_file_size(&conn, headers.user.uuid, size as u64).await?;
 
     let file_id = Uuid::new_v4();
     let folder_path = tokio::fs::canonicalize(CONFIG.folders.sends()).await?.join(send.uuid.to_string());
     let file_path = folder_path.join(file_id.to_string());
     tokio::fs::create_dir_all(&folder_path).await?;
 
-    tokio::fs::write(file_path, &data).await?;
+    replace_file(&file_path, &data).await?;
 
     if let Some(o) = send.data.as_object_mut() {
         o.insert(String::from("id"), Value::String(file_id.to_string()));
@@ -336,23 +343,13 @@ async fn post_send_file_v2(headers: Headers, data: Json<SendData>) -> Result<Jso
 
     enforce_disable_hide_email_policy(&data, &headers, &conn).await?;
 
-    let file_length = data.file_length;
-
-    let size_limit = match CONFIG.settings.user_attachment_limit {
-        Some(0) => err!("File uploads are disabled"),
-        Some(limit_kb) => {
-            let left = (limit_kb * 1024) - Attachment::size_count_by_user(&conn, headers.user.uuid).await?.0;
-            if left <= 0 {
-                err!("Attachment storage limit reached! Delete some attachments to free up space")
-            }
-            std::cmp::Ord::max(left as u64, SIZE_525_MB)
-        }
-        None => SIZE_525_MB,
+    let Some(file_length) = data.file_length else {
+        err!("Invalid send content", "The file length is missing")
     };
-
-    if file_length.is_some() && file_length.unwrap() as u64 > size_limit {
-        err!("Attachment storage limit exceeded with this file");
-    }
+    let Ok(size) = u64::try_from(file_length) else {
+        err!("Send size can't be negative")
+    };
+    check_send_file_size(&conn, headers.user.uuid, size).await?;
 
     let mut send = create_send(data, headers.user.uuid)?;
     OrganizationPolicy::check_send_controls(&conn, headers.user.uuid, &send).await?;
@@ -361,8 +358,8 @@ async fn post_send_file_v2(headers: Headers, data: Json<SendData>) -> Result<Jso
 
     if let Some(o) = send.data.as_object_mut() {
         o.insert(String::from("id"), Value::String(file_id.to_string()));
-        o.insert(String::from("size"), Value::Number(file_length.unwrap().into()));
-        o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length.unwrap().into())));
+        o.insert(String::from("size"), Value::Number(file_length.into()));
+        o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length.into())));
     }
     send.save(&conn).await?;
 
@@ -386,17 +383,23 @@ async fn post_send_file_v2_data(conn: AutoTxn, Path(path): Path<SendFilePath>, h
 
     let data = UploadDataV2::read(data).await?;
 
-    //TODO: disable overwriting of already existing file? atomic file replacement?
-
     let Some(mut send) = Send::get_for_user(&conn, path.uuid, headers.user.uuid).await? else {
         err!("Send not found. Unable to save the file.");
     };
+
+    // Only the file that was announced for this Send, whose size was checked
+    if !send.has_file(path.file_id) {
+        err!("Send file does not match the file of the Send");
+    }
+    if send.data["size"].as_u64() != Some(data.data.len() as u64) {
+        err!("Send file size does not match", format!("Expected {}, got {}", send.data["size"], data.data.len()));
+    }
 
     let folder_path = tokio::fs::canonicalize(CONFIG.folders.sends()).await?.join(path.uuid.to_string());
     let file_path = folder_path.join(path.file_id.to_string());
     tokio::fs::create_dir_all(&folder_path).await?;
 
-    tokio::fs::write(&file_path, &data.data).await?;
+    replace_file(&file_path, &data.data).await?;
 
     send.save(&conn).await?;
 
@@ -422,6 +425,9 @@ async fn get_accessible_send(uuid: Uuid, conn: &Conn) -> Result<Send> {
 
 fn check_send_password(send: &Send, password: Option<&str>, ip: &ClientIp) -> Result<()> {
     if send.password_hash.is_some() {
+        if password.is_some() {
+            crate::ratelimit::check_limit_login(&ip.ip)?;
+        }
         match password {
             Some(p) if send.check_password(p) => { /* Nothing to do here */ }
             Some(_) => err!("Invalid password", format!("IP: {}.", ip.ip)),
@@ -431,23 +437,29 @@ fn check_send_password(send: &Send, password: Option<&str>, ip: &ClientIp) -> Re
     Ok(())
 }
 
+/// Counts one more visit. Checks the limit again, as somebody else may have just used up the last one.
+async fn register_access(send: &Send, conn: &Conn) -> Result<Send> {
+    match Send::register_access(conn, send.uuid).await? {
+        Some(send) => Ok(send),
+        None => err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound),
+    }
+}
+
 async fn access_send(mut send: Send, conn: &Conn) -> Result<Json<Value>> {
     // Files are incremented during the download
     if send.atype == SendType::Text {
-        send.access_count += 1;
+        send = register_access(&send, conn).await?;
+        ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], Uuid::default(), conn).await?;
     }
-
-    send.save(conn).await?;
-
-    ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], Uuid::default(), conn).await?;
 
     Ok(Json(send.to_json_access(conn).await?))
 }
 
-async fn access_send_file(mut send: Send, file_id: Uuid, conn: &Conn) -> Result<Json<Value>> {
-    send.access_count += 1;
-
-    send.save(conn).await?;
+async fn access_send_file(send: Send, file_id: Uuid, conn: &Conn) -> Result<Json<Value>> {
+    if !send.has_file(file_id) {
+        err_code!(SEND_INACCESSIBLE_MSG, StatusCode::NotFound)
+    }
+    let send = register_access(&send, conn).await?;
 
     ws_users().send_send_update(UpdateType::SyncSendUpdate, &send, &[send.user_uuid.unwrap()], Uuid::default(), conn).await?;
 
@@ -1002,5 +1014,84 @@ mod tests {
         let policies = owner.get(&url).await.json();
         let controls = policies["data"].as_array().unwrap().iter().find(|p| p["type"] == 21).unwrap();
         assert_eq!((&controls["enabled"], &controls["data"]["disableSend"]), (&json!(true), &json!(true)));
+    }
+
+    async fn announce_file(owner: &TestClient, size: serde_json::Value) -> crate::test_harness::TestResponse {
+        let deletion = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
+        let body = json!({
+            "type": 1, "key": "2.sendkey|mac", "name": "2.file|mac", "file": { "fileName": "2.f|mac" },
+            "fileLength": size, "maxAccessCount": 1, "deletionDate": deletion, "disabled": false,
+        });
+        owner.post("/api/sends/file/v2", body).await
+    }
+
+    #[tokio::test]
+    async fn announced_file_sizes_are_checked() {
+        let owner = TestClient::register_and_login().await;
+        for size in [json!(null), json!(-1), json!(550_502_401)] {
+            announce_file(&owner, size).await.assert_status(400);
+        }
+        let announced = announce_file(&owner, json!(4)).await.json();
+        let url = format!("/api{}", announced["url"].as_str().unwrap());
+        let folder = url.rsplit_once('/').unwrap().0;
+        owner.post_multipart(&url, &[("data", Some("2.f|mac"), b"longer")]).await.assert_status(400);
+        owner.post_multipart(&format!("{folder}/{}", uuid::Uuid::new_v4()), &[("data", Some("2.f|mac"), b"file")]).await.assert_status(400);
+        let text = owner.create_text_send("2.text|mac").await["id"].as_str().unwrap().to_string();
+        let file_id = uuid::Uuid::new_v4();
+        owner.post_multipart(&format!("/api/sends/{text}/file/{file_id}"), &[("data", Some("2.f|mac"), b"file")]).await.assert_status(400);
+        owner.post_multipart(&url, &[("data", Some("2.f|mac"), b"file")]).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn an_announced_send_can_be_deleted_without_its_file() {
+        let owner = TestClient::register_and_login().await;
+        let id = announce_file(&owner, json!(4)).await.json()["sendResponse"]["id"].as_str().unwrap().to_string();
+        owner.delete(&format!("/api/sends/{id}")).await.assert_ok();
+        owner.get(&format!("/api/sends/{id}")).await.assert_status(400);
+    }
+
+    #[tokio::test]
+    async fn only_the_file_of_the_send_counts() {
+        let owner = TestClient::register_and_login().await;
+        let announced = announce_file(&owner, json!(4)).await.json();
+        let url = announced["url"].as_str().unwrap().to_string();
+        owner.post_multipart(&format!("/api{url}"), &[("data", Some("2.f|mac"), b"file")]).await.assert_ok();
+        let id = announced["sendResponse"]["id"].as_str().unwrap();
+        let anyone = TestClient::new().await;
+        let open = async |file: &str| anyone.post(&format!("/api/sends/{id}/access/file/{file}"), json!({})).await;
+        open(&uuid::Uuid::new_v4().to_string()).await.assert_status(404);
+        let file = url.rsplit('/').next().unwrap();
+        open(file).await.assert_ok();
+        open(file).await.assert_status(404);
+    }
+
+    #[tokio::test]
+    async fn the_access_limit_holds_for_simultaneous_visitors() {
+        let owner = TestClient::register_and_login().await;
+        let mut send = owner.create_text_send("2.limited|mac").await;
+        send["maxAccessCount"] = json!(3);
+        let id = send["id"].as_str().unwrap().to_string();
+        owner.put(&format!("/api/sends/{id}"), send.clone()).await.assert_ok();
+        let anyone = TestClient::new().await;
+        let url = format!("/api/sends/access/{}", send["accessId"].as_str().unwrap());
+        let visits = futures::future::join_all((0..12).map(|_| anyone.post(&url, json!({})))).await;
+        assert_eq!(visits.iter().filter(|v| v.status == 200).count(), 3);
+        assert_eq!(owner.get(&format!("/api/sends/{id}")).await.json()["accessCount"], 3);
+    }
+
+    /// A visitor who comes while the owner saves is neither forgotten, nor undoes the change.
+    #[tokio::test]
+    async fn saving_keeps_the_access_count() {
+        crate::test_harness::run_db_test(async |db| {
+            let deletion = chrono::Utc::now() + chrono::Duration::days(1);
+            let mut send = super::Send::new(super::SendType::Text, "2.old|mac".into(), json!({}), "2.key|mac".into(), deletion);
+            send.save(db.conn()).await.unwrap();
+            super::Send::register_access(db.conn(), send.uuid).await.unwrap().unwrap();
+            send.name = "2.new|mac".into();
+            send.save(db.conn()).await.unwrap();
+            let stored = super::Send::register_access(db.conn(), send.uuid).await.unwrap().unwrap();
+            assert_eq!((stored.access_count, stored.name.as_str()), (2, "2.new|mac"));
+        })
+        .await;
     }
 }

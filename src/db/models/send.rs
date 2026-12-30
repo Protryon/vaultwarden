@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use tokio_postgres::{Row, types::Json};
 
-use crate::{CONFIG, db::Conn, util::LowerCase};
+use crate::{db::Conn, util::LowerCase};
 
-use super::User;
+use super::{DeletedFiles, User};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -131,6 +131,11 @@ impl Send {
             && now < self.deletion_date
     }
 
+    /// Whether that is the file which belongs to this Send.
+    pub fn has_file(&self, file_id: Uuid) -> bool {
+        self.atype == SendType::File && self.data["id"].as_str().is_some_and(|id| id == file_id.to_string())
+    }
+
     pub fn check_password(&self, password: &str) -> bool {
         match (&self.password_hash, &self.password_salt, self.password_iter) {
             (Some(hash), Some(salt), Some(iter)) => crate::crypto::verify_password_hash(password.as_bytes(), salt, hash, iter as u32),
@@ -234,6 +239,19 @@ impl Send {
         Uuid::from_slice(&uuid_vec).map_err(|_| Error::bad_request("invalid access id"))
     }
 
+    /// Counts a visitor, unless the limit was reached. Only touches the counter, as the owner may be
+    /// changing the rest at the same time.
+    pub async fn register_access(conn: &Conn, uuid: Uuid) -> Result<Option<Self>> {
+        let sql = r"UPDATE sends SET access_count = access_count + 1, revision_date = $2
+        WHERE uuid = $1 AND (max_access_count IS NULL OR access_count < max_access_count) RETURNING *";
+        let send: Option<Self> = conn.query_opt(sql, &[&uuid, &Utc::now()]).await.ise()?.map(Into::into);
+        if let Some(user_uuid) = send.as_ref().and_then(|send| send.user_uuid) {
+            User::flag_revision_for(conn, user_uuid).await.ise()?;
+        }
+        Ok(send)
+    }
+
+    /// The access count of a stored Send stays as it is, see [`register_access`](Self::register_access).
     pub async fn save(&mut self, conn: &Conn) -> Result<()> {
         self.revision_date = Utc::now();
 
@@ -251,7 +269,6 @@ impl Send {
         password_salt = EXCLUDED.password_salt,
         password_iter = EXCLUDED.password_iter,
         max_access_count = EXCLUDED.max_access_count,
-        access_count = EXCLUDED.access_count,
         creation_date = EXCLUDED.creation_date,
         revision_date = EXCLUDED.revision_date,
         expiration_date = EXCLUDED.expiration_date,
@@ -287,13 +304,12 @@ impl Send {
     pub async fn delete(&self, conn: &mut Conn) -> Result<()> {
         let txn = conn.transaction().await.ise()?;
         txn.execute(r"DELETE FROM sends WHERE uuid = $1", &[&self.uuid]).await.ise()?;
-        if self.atype == SendType::File {
-            tokio::fs::remove_dir_all(CONFIG.folders.sends().join(self.uuid.to_string())).await.ise()?;
-        }
         if let Some(uuid) = self.user_uuid {
             User::flag_revision_for(txn.client(), uuid).await.ise()?;
         }
         txn.commit().await.ise()?;
+        // Nothing was uploaded yet if the client gave up in between
+        DeletedFiles::of_sends([self.uuid]).remove().await;
         Ok(())
     }
 

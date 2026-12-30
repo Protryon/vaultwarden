@@ -225,6 +225,19 @@ pub async fn write_file(path: &str, content: &[u8]) -> Result<(), std::io::Error
     Ok(())
 }
 
+/// Writes next to `path` first, so an interrupted upload never leaves half a file under its name.
+pub async fn replace_file(path: &Path, content: &[u8]) -> IOResult<()> {
+    let temporary = path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+    let written = match tokio::fs::write(&temporary, content).await {
+        Ok(()) => tokio::fs::rename(&temporary, path).await,
+        Err(e) => Err(e),
+    };
+    if written.is_err() {
+        tokio::fs::remove_file(&temporary).await.ok();
+    }
+    written
+}
+
 pub async fn delete_file(path: &Path) -> IOResult<()> {
     let res = tokio::fs::remove_file(path).await;
 

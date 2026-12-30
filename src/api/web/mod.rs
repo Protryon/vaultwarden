@@ -124,16 +124,27 @@ struct AttachmentPath {
     filename: Uuid,
 }
 
-async fn attachments(Path(path): Path<AttachmentPath>) -> Result<Response> {
-    let conn = DB.get().await.map_err(Error::internal)?;
-    //TODO: why no user auth??
-    let Some(attachment) = Attachment::get_with_cipher(&conn, path.filename, path.uuid).await? else {
+#[derive(Deserialize)]
+struct AttachmentQuery {
+    token: Option<String>,
+}
+
+async fn attachments(Path(path): Path<AttachmentPath>, Query(query): Query<AttachmentQuery>) -> Result<Response> {
+    let Some(claims) = query.token.and_then(|token| crate::auth::decode_file_download(&token).ok()) else {
         return not_found();
     };
+    if claims.sub != format!("{}/{}", path.uuid, path.filename) {
+        return not_found();
+    }
+    let conn = DB.get().await.map_err(Error::internal)?;
+    if Attachment::get_with_cipher(&conn, path.filename, path.uuid).await?.is_none() {
+        return not_found();
+    }
     let path = CONFIG.folders.attachments().join(path.uuid.to_string()).join(path.filename.to_string());
     match tokio::fs::read(&path).await {
         Ok(raw) => (
-            [(CONTENT_DISPOSITION, format!(r#"attachment; filename="{}""#, attachment.file_name))],
+            // The stored name is encrypted, and clients know the real one
+            [(CONTENT_DISPOSITION, "attachment")],
             Typed(ContentType::from(mime::APPLICATION_OCTET_STREAM)),
             raw,
         )

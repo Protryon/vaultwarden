@@ -6,7 +6,7 @@ use std::{cmp::Ordering, collections::HashMap, str::FromStr};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::{CollectionUser, GroupUser, KeyId, OrgPolicyType, TwoFactor, User};
+use super::{CollectionUser, DeletedFiles, GroupUser, KeyId, OrgPolicyType, TwoFactor, User};
 use crate::{CONFIG, db::Conn};
 
 #[derive(Debug)]
@@ -303,10 +303,11 @@ impl Organization {
         Ok(())
     }
 
-    pub async fn delete(&self, conn: &Conn) -> Result<()> {
+    pub async fn delete(&self, conn: &Conn) -> Result<DeletedFiles> {
         Self::flag_revision(conn, self.uuid).await.ise()?;
+        let ciphers = conn.query(r"SELECT uuid FROM ciphers WHERE organization_uuid = $1", &[&self.uuid]).await.ise()?;
         conn.execute(r"DELETE FROM organizations WHERE uuid = $1", &[&self.uuid]).await.ise()?;
-        Ok(())
+        Ok(DeletedFiles::of_ciphers(ciphers.into_iter().map(|row| row.get(0))))
     }
 
     pub async fn get(conn: &Conn, uuid: Uuid) -> Result<Option<Self>> {

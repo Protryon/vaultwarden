@@ -21,7 +21,7 @@ mod two_factor_incomplete;
 mod user;
 
 pub use self::archive::Archive;
-pub use self::attachment::Attachment;
+pub use self::attachment::{Attachment, DeletedFiles};
 pub use self::auth_request::AuthRequest;
 pub use self::cipher::{Cipher, CipherType, FullCipher, RepromptType, is_blob_encrypted};
 pub use self::collection::{Collection, CollectionCipher, CollectionUser, CollectionWithAccess};

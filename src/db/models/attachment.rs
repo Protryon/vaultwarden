@@ -1,15 +1,50 @@
 use std::{io::ErrorKind, path::PathBuf};
 
 use axol::{ErrorExt, Result};
-use log::debug;
+use log::{debug, error};
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{CONFIG, db::Conn};
+use crate::{
+    CONFIG,
+    auth::{encode_jwt, generate_file_download_claims},
+    db::Conn,
+};
 
 use super::Cipher;
+
+/// Folders with the uploads of what was just deleted from the database. They can't be brought back,
+/// so [`remove`](Self::remove) them only once the transaction is committed.
+#[derive(Default)]
+#[must_use = "the files stay on disk until `remove` is called"]
+pub struct DeletedFiles(Vec<PathBuf>);
+
+impl DeletedFiles {
+    pub fn of_ciphers(cipher_uuids: impl IntoIterator<Item = Uuid>) -> Self {
+        Self(cipher_uuids.into_iter().map(|uuid| CONFIG.folders.attachments().join(uuid.to_string())).collect())
+    }
+
+    pub fn of_sends(send_uuids: impl IntoIterator<Item = Uuid>) -> Self {
+        Self(send_uuids.into_iter().map(|uuid| CONFIG.folders.sends().join(uuid.to_string())).collect())
+    }
+
+    pub fn and(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        self
+    }
+
+    /// The rows are gone already, so a failure is only logged.
+    pub async fn remove(self) {
+        for folder in self.0 {
+            match tokio::fs::remove_dir_all(&folder).await {
+                Err(e) if e.kind() != ErrorKind::NotFound => error!("failed to remove {}: {e}", folder.display()),
+                _ => {}
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Attachment {
@@ -47,11 +82,14 @@ impl Attachment {
         CONFIG.folders.attachments().join(self.cipher_uuid.to_string()).join(self.uuid.to_string())
     }
 
+    /// Whoever has the link can download the (encrypted) file, so it only works for a few minutes.
     pub fn get_url(&self) -> Url {
         let mut url = CONFIG.settings.public.clone();
         url.path_segments_mut().unwrap().push("attachments");
         url.path_segments_mut().unwrap().push(&self.cipher_uuid.to_string());
         url.path_segments_mut().unwrap().push(&self.uuid.to_string());
+        let token = encode_jwt(&generate_file_download_claims(self.cipher_uuid, self.uuid));
+        url.query_pairs_mut().append_pair("token", &token);
         url
     }
 
@@ -86,14 +124,14 @@ impl Attachment {
         Ok(())
     }
 
+    /// Only the row: call [`delete_file`](Self::delete_file) once the transaction is committed.
     pub async fn delete(&self, conn: &Conn) -> Result<()> {
         conn.execute(r"DELETE FROM attachments WHERE uuid = $1", &[&self.uuid]).await.ise()?;
         Cipher::flag_revision(conn, self.cipher_uuid).await.ise()?;
-        self.delete_file().await.ise()?;
         Ok(())
     }
 
-    async fn delete_file(&self) -> Result<()> {
+    pub async fn delete_file(&self) -> Result<()> {
         let file_path = self.get_file_path();
         match crate::util::delete_file(&file_path).await {
             // Ignore "file not found" errors. This can happen when the

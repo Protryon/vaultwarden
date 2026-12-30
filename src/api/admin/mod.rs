@@ -129,6 +129,7 @@ async fn post_admin_login(mut jar: CookieJar, ip: ClientIp, data: Form<LoginForm
         .max_age(cookie::time::Duration::minutes(CONFIG.advanced.admin_session_lifetime))
         .same_site(SameSite::Strict)
         .http_only(true)
+        .secure(CONFIG.settings.public.scheme() == "https")
         .build();
 
     jar = jar.add(cookie);
@@ -519,8 +520,9 @@ async fn delete_user(Path(uuid): Path<Uuid>, _token: AdminToken, conn: AutoTxn) 
     let user = get_user_or_404(uuid, &conn).await?;
 
     // Not logged for the user's organizations, as the events about a user go away with the account
-    user.delete(&conn).await?;
+    let files = user.delete(&conn).await?;
     conn.commit().await?;
+    files.remove().await;
 
     Ok(())
 }
@@ -574,6 +576,7 @@ async fn enable_user(Path(uuid): Path<Uuid>, _token: AdminToken) -> Result<()> {
 async fn remove_2fa(Path(uuid): Path<Uuid>, _token: AdminToken, conn: AutoTxn) -> Result<()> {
     let mut user = get_user_or_404(uuid, &conn).await?;
     TwoFactor::delete_all_by_user(&conn, user.uuid).await?;
+    Device::clear_twofactor_remember_by_user(&conn, user.uuid).await?;
     user.totp_recover = None;
     user.save(&conn).await?;
 
@@ -684,7 +687,8 @@ async fn delete_organization(Path(uuid): Path<Uuid>, _token: AdminToken) -> Resu
     let conn = DB.get().await.map_err(Error::internal)?;
 
     let org = Organization::get(&conn, uuid).await?.ok_or(Error::NotFound)?;
-    org.delete(&conn).await
+    org.delete(&conn).await?.remove().await;
+    Ok(())
 }
 
 #[derive(Deserialize)]
