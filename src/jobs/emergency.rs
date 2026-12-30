@@ -4,7 +4,7 @@ use log::{debug, error};
 
 use crate::{
     CONFIG,
-    db::{DB, EmergencyAccess, EmergencyAccessStatus, User},
+    db::{Conn, DB, EmergencyAccess, User},
 };
 
 pub async fn emergency_request_timeout_job() -> Result<()> {
@@ -31,18 +31,15 @@ pub async fn emergency_request_timeout_job() -> Result<()> {
         if recovery_allowed_at <= now {
             // Only update the access status
             // Updating the whole record could cause issues when the emergency_notification_reminder_job is also active
-            emer.update_access_status_and_save(&conn, EmergencyAccessStatus::RecoveryApproved, now).await?;
+            if !emer.approve_timed_out(&conn, now).await? {
+                continue;
+            }
 
-            if CONFIG.mail_enabled() {
-                // get grantor user to send Accepted email
-                let grantor_user = User::get(&conn, emer.grantor_uuid).await?.ok_or(Error::NotFound)?;
-
-                // get grantee user to send Accepted email
-                let grantee_user = User::get(&conn, emer.grantee_uuid.ok_or(Error::NotFound)?).await?.ok_or(Error::NotFound)?;
-
-                crate::mail::send_emergency_access_recovery_timed_out(&grantor_user.email, &grantee_user.name, emer.get_type_as_str()).await?;
-
-                crate::mail::send_emergency_access_recovery_approved(&grantee_user.email, &grantor_user.name).await?;
+            // One address that doesn't work must not hold up the other requests
+            if CONFIG.mail_enabled()
+                && let Err(e) = notify_timed_out(&conn, &emer).await
+            {
+                error!("failed to send the emails about emergency access {}: {e}", emer.uuid);
             }
         }
     }
@@ -81,22 +78,31 @@ pub async fn emergency_notification_reminder_job() -> Result<()> {
             // Updating the whole record could cause issues when the emergency_request_timeout_job is also active
             emer.update_last_notification_date_and_save(&conn, now).await?;
 
-            if CONFIG.mail_enabled() {
-                // get grantor user to send Accepted email
-                let grantor_user = User::get(&conn, emer.grantor_uuid).await?.ok_or(Error::NotFound)?;
-
-                // get grantee user to send Accepted email
-                let grantee_user = User::get(&conn, emer.grantee_uuid.ok_or(Error::NotFound)?).await?.ok_or(Error::NotFound)?;
-
-                crate::mail::send_emergency_access_recovery_reminder(
-                    &grantor_user.email,
-                    &grantee_user.name,
-                    emer.get_type_as_str(),
-                    "1", // This notification is only triggered one day before the activation
-                )
-                .await?;
+            if CONFIG.mail_enabled()
+                && let Err(e) = remind_grantor(&conn, &emer).await
+            {
+                error!("failed to send the reminder about emergency access {}: {e}", emer.uuid);
             }
         }
     }
     Ok(())
+}
+
+/// The grantor and the grantee.
+async fn get_both_users(conn: &Conn, emer: &EmergencyAccess) -> Result<(User, User)> {
+    let grantor_user = User::get(conn, emer.grantor_uuid).await?.ok_or(Error::NotFound)?;
+    let grantee_user = User::get(conn, emer.grantee_uuid.ok_or(Error::NotFound)?).await?.ok_or(Error::NotFound)?;
+    Ok((grantor_user, grantee_user))
+}
+
+async fn notify_timed_out(conn: &Conn, emer: &EmergencyAccess) -> Result<()> {
+    let (grantor_user, grantee_user) = get_both_users(conn, emer).await?;
+    crate::mail::send_emergency_access_recovery_timed_out(&grantor_user.email, &grantee_user.name, emer.get_type_as_str()).await?;
+    crate::mail::send_emergency_access_recovery_approved(&grantee_user.email, &grantor_user.name).await
+}
+
+async fn remind_grantor(conn: &Conn, emer: &EmergencyAccess) -> Result<()> {
+    let (grantor_user, grantee_user) = get_both_users(conn, emer).await?;
+    // This notification is only triggered one day before the activation
+    crate::mail::send_emergency_access_recovery_reminder(&grantor_user.email, &grantee_user.name, emer.get_type_as_str(), "1").await
 }

@@ -27,8 +27,8 @@ impl From<Row> for Folder {
     fn from(row: Row) -> Self {
         Self {
             uuid: row.get(0),
-            updated_at: row.get(1),
-            created_at: row.get(2),
+            created_at: row.get(1),
+            updated_at: row.get(2),
             user_uuid: row.get(3),
             name: row.get(4),
         }

@@ -161,7 +161,7 @@ async fn put_auth_request(Path(uuid): Path<Uuid>, headers: Headers, data: Json<A
 
         // Notify both the anonymous hub (the still-unauthenticated requesting device) and the
         // authenticated hub of the user so any other devices update their pending list.
-        ws_anonymous_subscriptions().send_auth_response(auth_request.user_uuid, auth_request.uuid).await;
+        ws_anonymous_subscriptions().send_auth_response(auth_request.user_uuid, auth_request.uuid);
         ws_users().send_auth_response(auth_request.user_uuid, auth_request.uuid, &headers.device, &conn).await?;
     } else {
         // If denied, there's no reason to keep the request around.

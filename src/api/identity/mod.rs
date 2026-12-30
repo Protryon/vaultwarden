@@ -27,6 +27,7 @@ use crate::{
     // util::{CookieManager, CustomRedirect},
     CONFIG,
     auth::{ClientHeaders, ClientIp, encode_jwt, generate_organization_api_key_login_claims, generate_send_access_claims, generate_ssotoken_claims},
+    config::PUBLIC_NO_TRAILING_SLASH,
     db::{Conn, DB, Device, EventType, Organization, OrganizationApiKey, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserOrgStatus, UserOrganization},
     error::MapResult,
     events::log_user_event,
@@ -1075,7 +1076,6 @@ async fn oidc_signin(Query(query): Query<OidcSigninQuery>, mut jar: CookieJar) -
 #[derive(Deserialize)]
 #[allow(non_snake_case)]
 struct AuthorizeData {
-    #[allow(unused)]
     client_id: Option<String>,
     redirect_uri: String,
     #[allow(unused)]
@@ -1096,7 +1096,25 @@ struct AuthorizeData {
     sso_token: Option<String>,
 }
 
+/// Where the authorization code goes. It is worth a login, so only to the clients' own addresses.
+/// Ref: https://github.com/bitwarden/server/blob/main/src/Identity/IdentityServer/StaticClientStore.cs
+fn sso_redirect_uri(client_id: Option<&str>, requested: &str) -> Option<String> {
+    const APP_URI: &str = "bitwarden://sso-callback";
+    // The desktop app uses this one when it can't register its own scheme
+    let localhost = (8065..=8070).map(|port| format!("http://localhost:{port}")).find(|uri| uri == requested);
+    match client_id? {
+        "web" | "browser" => Some(format!("{}/sso-connector.html", *PUBLIC_NO_TRAILING_SLASH)),
+        "desktop" => Some(localhost.unwrap_or_else(|| APP_URI.to_string())),
+        "mobile" => Some(APP_URI.to_string()),
+        "cli" => localhost,
+        _ => None,
+    }
+}
+
 async fn authorize(Query(data): Query<AuthorizeData>, mut jar: CookieJar) -> Result<Response> {
+    let Some(redirect_uri) = sso_redirect_uri(data.client_id.as_deref(), &data.redirect_uri) else {
+        err!("Unsupported redirect uri")
+    };
     match get_client_from_sso_config().await {
         Ok((_http_client, client)) => {
             let (auth_url, _csrf_state, nonce) = client
@@ -1110,7 +1128,7 @@ async fn authorize(Query(data): Query<AuthorizeData>, mut jar: CookieJar) -> Res
             sso_nonce.save(&conn).await?;
 
             let mut cookie = Cookie::from("redirect_uri");
-            cookie.set_value(data.redirect_uri);
+            cookie.set_value(redirect_uri);
             jar = jar.add(cookie);
             let mut cookie = Cookie::from("state");
             cookie.set_value(data.state);
@@ -1309,5 +1327,45 @@ mod tests {
         let client = TestClient::new().await;
         let resp = client.post_form("/identity/connect/token", &[("grant_type", "made_up")]).await;
         assert!(resp.status >= 400, "invalid grant type should fail, got {}: {}", resp.status, resp.body);
+    }
+
+    #[tokio::test]
+    async fn sso_codes_only_go_to_the_clients() {
+        crate::test_harness::init_globals().await;
+        let web = format!("{}/sso-connector.html", *crate::config::PUBLIC_NO_TRAILING_SLASH);
+        let foreign = "https://elsewhere.example/";
+        for (client, requested, expected) in [
+            (Some("web"), foreign, Some(web.as_str())),
+            (Some("browser"), web.as_str(), Some(web.as_str())),
+            (Some("mobile"), foreign, Some("bitwarden://sso-callback")),
+            (Some("desktop"), "bitwarden://sso-callback", Some("bitwarden://sso-callback")),
+            (Some("desktop"), "http://localhost:8066", Some("http://localhost:8066")),
+            (Some("cli"), "http://localhost:8070", Some("http://localhost:8070")),
+            (Some("cli"), "http://localhost:8071", None),
+            (Some("other"), foreign, None),
+            (None, foreign, None),
+        ] {
+            assert_eq!(super::sso_redirect_uri(client, requested).as_deref(), expected, "{client:?} {requested}");
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_users_lose_their_session() {
+        let client = TestClient::register_and_login().await;
+        let form = [
+            ("grant_type", "password"),
+            ("username", client.email.as_str()),
+            ("password", client.master_password_hash.as_str()),
+            ("scope", "api offline_access"),
+            ("client_id", "web"),
+            ("device_identifier", client.device_id.as_str()),
+            ("device_name", "test-harness"),
+            ("device_type", "14"),
+        ];
+        let login = client.post_form("/identity/connect/token", &form).await.json();
+        let refresh = [("grant_type", "refresh_token"), ("refresh_token", login["refresh_token"].as_str().unwrap()), ("client_id", "web")];
+        client.sql("UPDATE users SET enabled = false WHERE uuid = $1", &[&client.user_id.unwrap()]).await;
+        client.get("/api/sync").await.assert_status(401);
+        client.post_form("/identity/connect/token", &refresh).await.assert_status(400);
     }
 }

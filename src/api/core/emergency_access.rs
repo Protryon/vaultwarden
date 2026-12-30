@@ -10,8 +10,8 @@ use crate::{
     api::core::accounts::NewCredentialsData,
     auth::{Headers, decode_emergency_access_invite},
     db::{
-        Attachment, Cipher, Conn, DB, EmergencyAccess, EmergencyAccessStatus, EmergencyAccessType, FullCipher, Invitation, OrganizationPolicy, TwoFactor, User,
-        UserOrgType, UserOrganization,
+        Attachment, Cipher, Conn, DB, Device, EmergencyAccess, EmergencyAccessStatus, EmergencyAccessType, FullCipher, Invitation, OrganizationPolicy,
+        TwoFactor, User, UserOrgType, UserOrganization,
     },
     mail,
     util::AutoTxn,
@@ -584,6 +584,7 @@ async fn password_emergency_access(conn: AutoTxn, Path(emergency_id): Path<Uuid>
 
     // Disable TwoFactor providers since they will otherwise block logins
     TwoFactor::delete_all_by_user(&conn, grantor_user.uuid).await?;
+    Device::clear_twofactor_remember_by_user(&conn, grantor_user.uuid).await?;
 
     // Remove grantor from all organisations unless Owner
     for user_org in UserOrganization::find_by_user(&conn, grantor_user.uuid).await? {
@@ -800,5 +801,30 @@ mod tests {
 
         grantor.post(&format!("{access}/delete"), json!(null)).await.assert_ok();
         contact.get(&file).await.assert_status(400);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_request_does_not_time_out_into_an_approval() {
+        use crate::db::{EmergencyAccess, EmergencyAccessStatus, EmergencyAccessType, User};
+        crate::test_harness::run_db_test(async |db| {
+            let (mut grantor, mut grantee) = (User::new("grantor@example.test".into()), User::new("grantee@example.test".into()));
+            grantor.save(db.conn()).await.unwrap();
+            grantee.save(db.conn()).await.unwrap();
+            let mut access = EmergencyAccess::new(grantor.uuid, grantee.email.clone(), EmergencyAccessStatus::RecoveryInitiated, EmergencyAccessType::View, 1);
+            access.grantee_uuid = Some(grantee.uuid);
+            // Postgres stores microseconds
+            access.recovery_initiated_at = chrono::DateTime::from_timestamp_micros(1_700_000_000_000_000);
+            access.save(db.conn()).await.unwrap();
+            let mut seen_by_job = EmergencyAccess::find_all_recoveries_initiated(db.conn()).await.unwrap().remove(0);
+
+            access.status = EmergencyAccessStatus::Confirmed;
+            access.save(db.conn()).await.unwrap();
+            assert!(!seen_by_job.approve_timed_out(db.conn(), chrono::Utc::now()).await.unwrap());
+
+            access.status = EmergencyAccessStatus::RecoveryInitiated;
+            access.save(db.conn()).await.unwrap();
+            assert!(seen_by_job.approve_timed_out(db.conn(), chrono::Utc::now()).await.unwrap());
+        })
+        .await;
     }
 }

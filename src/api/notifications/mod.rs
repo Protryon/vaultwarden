@@ -274,7 +274,10 @@ fn serialize(val: Value) -> Vec<u8> {
 
 fn deserialize(mut val: &[u8]) -> Result<Value> {
     let len = val.read_u32_varint()?;
-    let out = read_value(&mut &val[..len as usize])?;
+    let Some(mut message) = val.get(..len as usize) else {
+        anyhow::bail!("message is shorter than its length");
+    };
+    let out = read_value(&mut message)?;
     Ok(out)
 }
 
@@ -319,10 +322,11 @@ pub struct WebSocketUsers {
 }
 
 impl WebSocketUsers {
-    async fn send_update(&self, user_uuid: Uuid, data: &[u8]) {
+    fn send_update(&self, user_uuid: Uuid, data: &[u8]) {
         if let Some(user) = self.map.get(&user_uuid).map(|v| v.clone()) {
             for (_, sender) in user.iter() {
-                if let Err(e) = sender.send(Message::Binary(data.to_vec())).await {
+                // Never wait for a client that doesn't read: whoever made the change would wait along
+                if let Err(e) = sender.try_send(Message::Binary(data.to_vec())) {
                     error!("Error sending WS update {e}");
                 }
             }
@@ -334,7 +338,7 @@ impl WebSocketUsers {
         let data =
             create_update(vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.last_revision(conn).await?))], ut, None);
 
-        self.send_update(user.uuid, &data).await;
+        self.send_update(user.uuid, &data);
 
         if CONFIG.push.is_some() {
             push_user_update(ut, user);
@@ -353,7 +357,7 @@ impl WebSocketUsers {
         }
         let data = create_update(payload, UpdateType::LogOut, acting_device_uuid);
 
-        self.send_update(user.uuid, &data).await;
+        self.send_update(user.uuid, &data);
 
         if CONFIG.push.is_some() {
             push_logout(user, acting_device_uuid, reason, conn).await?;
@@ -372,7 +376,7 @@ impl WebSocketUsers {
             Some(acting_device_uuid),
         );
 
-        self.send_update(folder.user_uuid, &data).await;
+        self.send_update(folder.user_uuid, &data);
 
         if CONFIG.push.is_some() {
             push_folder_update(ut, folder, acting_device_uuid, conn).await?;
@@ -424,7 +428,7 @@ impl WebSocketUsers {
         );
 
         for uuid in user_uuids {
-            self.send_update(*uuid, &data).await;
+            self.send_update(*uuid, &data);
         }
 
         if CONFIG.push.is_some() && user_uuids.len() == 1 {
@@ -443,7 +447,7 @@ impl WebSocketUsers {
         );
 
         for uuid in user_uuids {
-            self.send_update(*uuid, &data).await;
+            self.send_update(*uuid, &data);
         }
         if CONFIG.push.is_some() && user_uuids.len() == 1 {
             push_send_update(ut, send, acting_device_uuid, conn).await?;
@@ -457,7 +461,7 @@ impl WebSocketUsers {
             UpdateType::AuthRequest,
             Some(device.uuid),
         );
-        self.send_update(user_uuid, &data).await;
+        self.send_update(user_uuid, &data);
 
         if CONFIG.push.is_some() {
             push_auth_request(user_uuid, auth_request_uuid, device, conn).await?;
@@ -471,7 +475,7 @@ impl WebSocketUsers {
             UpdateType::AuthRequestResponse,
             Some(device.uuid),
         );
-        self.send_update(user_uuid, &data).await;
+        self.send_update(user_uuid, &data);
 
         if CONFIG.push.is_some() {
             push_auth_response(user_uuid, auth_request_uuid, device, conn).await?;
@@ -488,21 +492,21 @@ pub struct AnonymousWebSocketSubscriptions {
 }
 
 impl AnonymousWebSocketSubscriptions {
-    async fn send_update(&self, token: Uuid, data: &[u8]) {
+    fn send_update(&self, token: Uuid, data: &[u8]) {
         if let Some(sender) = self.map.get(&token).map(|v| v.clone())
-            && let Err(e) = sender.send(Message::Binary(data.to_vec())).await
+            && let Err(e) = sender.try_send(Message::Binary(data.to_vec()))
         {
             error!("Error sending anonymous WS update {e}");
         }
     }
 
-    pub async fn send_auth_response(&self, user_uuid: Uuid, auth_request_uuid: Uuid) {
+    pub fn send_auth_response(&self, user_uuid: Uuid, auth_request_uuid: Uuid) {
         let data = create_anonymous_update(
             vec![("Id".into(), auth_request_uuid.to_string().into()), ("UserId".into(), user_uuid.to_string().into())],
             UpdateType::AuthRequestResponse,
             user_uuid,
         );
-        self.send_update(auth_request_uuid, &data).await;
+        self.send_update(auth_request_uuid, &data);
     }
 }
 
@@ -595,4 +599,20 @@ pub enum UpdateType {
     AuthRequestResponse = 16,
 
     None = 100,
+}
+
+#[cfg(test)]
+mod tests {
+    use rmpv::Value;
+
+    use super::{deserialize, serialize};
+
+    #[test]
+    fn truncated_frames_are_errors() {
+        for frame in [&[][..], &[5], &[5, 0x91], &[0xff, 0xff, 0xff, 0xff, 0x0f, 0x91]] {
+            assert!(deserialize(frame).is_err());
+        }
+        let ping = Value::Array(vec![6.into()]);
+        assert_eq!(deserialize(&serialize(ping.clone())).unwrap(), ping);
+    }
 }

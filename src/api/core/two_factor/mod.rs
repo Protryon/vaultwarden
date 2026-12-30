@@ -419,4 +419,76 @@ mod tests {
             login(&client, &[("two_factor_provider", "3"), ("two_factor_token", code)]).await.assert_status(400);
         }
     }
+
+    fn is_challenge(response: &crate::test_harness::TestResponse) -> bool {
+        response.status == 400 && response.json()["TwoFactorProviders"].is_array()
+    }
+
+    async fn remembered_login(client: &TestClient, token: &str) -> crate::test_harness::TestResponse {
+        login(client, &[("twoFactorProvider", "5"), ("twoFactorToken", token)]).await
+    }
+
+    #[tokio::test]
+    async fn a_remembered_device_skips_the_second_factor() {
+        let client = TestClient::register_and_login().await;
+        let secret = client.enable_totp().await;
+        let code = crate::test_harness::totp_code(&secret, 1);
+        let first = login(&client, &[("twoFactorProvider", "0"), ("twoFactorToken", &code), ("twoFactorRemember", "1")]).await;
+        first.assert_ok();
+        let token = first.json()["TwoFactorToken"].as_str().expect("remember token").to_string();
+
+        let second = remembered_login(&client, &token).await;
+        second.assert_ok();
+        // Every login hands out the next one
+        let next = second.json()["TwoFactorToken"].as_str().expect("next remember token").to_string();
+        assert!(is_challenge(&remembered_login(&client, &token).await));
+        assert!(is_challenge(&remembered_login(&client, "invalid").await));
+
+        // Not on another device
+        let mut other = TestClient::new().await;
+        other.email = client.email.clone();
+        other.master_password_hash = client.master_password_hash.clone();
+        assert!(is_challenge(&remembered_login(&other, &next).await));
+
+        // And not once two-step login was set up anew
+        let next = remembered_login(&client, &next).await.json()["TwoFactorToken"].as_str().unwrap().to_string();
+        let body = json!({ "masterPasswordHash": client.master_password_hash, "type": 0 });
+        client.post("/api/two-factor/disable", body).await.assert_ok();
+        client.enable_totp().await;
+        assert!(is_challenge(&remembered_login(&client, &next).await));
+    }
+
+    #[tokio::test]
+    async fn a_new_password_forgets_remembered_devices() {
+        let mut client = TestClient::register_and_login().await;
+        let secret = client.enable_totp().await;
+        let code = crate::test_harness::totp_code(&secret, 1);
+        let first = login(&client, &[("twoFactorProvider", "0"), ("twoFactorToken", &code), ("twoFactorRemember", "1")]).await.json();
+        let token = first["TwoFactorToken"].as_str().unwrap().to_string();
+        client.token = Some(first["access_token"].as_str().unwrap().to_string());
+
+        let body = json!({ "masterPasswordHash": client.master_password_hash, "newMasterPasswordHash": "new", "key": "2.new|mac" });
+        client.post("/api/accounts/password", body).await.assert_ok();
+        client.master_password_hash = "new".into();
+        assert!(is_challenge(&remembered_login(&client, &token).await));
+    }
+
+    #[tokio::test]
+    async fn login_with_the_recovery_code() {
+        let client = TestClient::register_and_login().await;
+        client.enable_totp().await;
+        let password = json!({ "masterPasswordHash": client.master_password_hash });
+        let code = client.post("/api/two-factor/get-recover", password).await.json()["code"].as_str().unwrap().to_string();
+        let recover = async |code: &str| login(&client, &[("twoFactorProvider", "8"), ("twoFactorToken", code)]).await;
+
+        recover("WRONG").await.assert_status(400);
+        assert!(is_challenge(&login(&client, &[]).await));
+        // As the web vault shows it
+        let shown: String = code.to_lowercase().as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(" ");
+        recover(&shown).await.assert_ok();
+        // That turned two-step login off
+        login(&client, &[]).await.assert_ok();
+        client.enable_totp().await;
+        recover(&code).await.assert_status(400);
+    }
 }

@@ -4,7 +4,7 @@ use axol::{Error, ErrorExt, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use tokio_postgres::Row;
+use tokio_postgres::{Row, types::ToSql};
 use uuid::Uuid;
 
 use crate::db::Conn;
@@ -193,18 +193,23 @@ impl EmergencyAccess {
         Ok(())
     }
 
-    pub async fn update_access_status_and_save(&mut self, conn: &Conn, status: EmergencyAccessStatus, date: DateTime<Utc>) -> Result<()> {
-        self.status = status;
+    /// Approves a request whose wait time is over. Returns `false` if it isn't pending anymore, because
+    /// the grantor has just answered it.
+    pub async fn approve_timed_out(&mut self, conn: &Conn, date: DateTime<Utc>) -> Result<bool> {
+        let sql = r"UPDATE emergency_access SET status = $1, updated_at = $2 WHERE uuid = $3 AND status = $4 AND recovery_initiated_at = $5";
+        let (approved, initiated) = (EmergencyAccessStatus::RecoveryApproved, EmergencyAccessStatus::RecoveryInitiated);
+        let params: [&(dyn ToSql + Sync); 5] = [&(approved as i32), &date, &self.uuid, &(initiated as i32), &self.recovery_initiated_at];
+        if conn.execute(sql, &params).await.ise()? == 0 {
+            return Ok(false);
+        }
+        self.status = approved;
         self.updated_at = date;
 
         User::flag_revision_for(conn, self.grantor_uuid).await.ise()?;
         if let Some(grantee) = self.grantee_uuid {
             User::flag_revision_for(conn, grantee).await.ise()?;
         }
-        conn.execute(r"UPDATE emergency_access SET status = $1, updated_at = $2 WHERE uuid = $3", &[&(self.status as i32), &self.updated_at, &self.uuid])
-            .await
-            .ise()?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn update_last_notification_date_and_save(&mut self, conn: &Conn, date: DateTime<Utc>) -> Result<()> {

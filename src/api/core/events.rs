@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     CONFIG,
     auth::{Headers, OrgAdminHeaders},
-    db::{Cipher, DB, Event, EventType, UserOrganization},
+    db::{Cipher, DB, Event, EventType, UserOrgStatus, UserOrganization},
     events::{log_event, log_user_event},
 };
 
@@ -164,13 +164,15 @@ pub async fn post_events_collect(headers: Headers, data: Json<Vec<EventCollectio
                 log_user_event(event.r#type, headers.user.uuid, headers.device.atype, event.date, headers.ip, &mut conn).await?;
             }
             1600..=1699 => {
-                if let Some(org_uuid) = event.organization_id {
+                if let Some(org_uuid) = event.organization_id
+                    && UserOrganization::get(&conn, headers.user.uuid, org_uuid).await?.is_some_and(|m| m.has_status(UserOrgStatus::Confirmed))
+                {
                     log_event(event.r#type, org_uuid, org_uuid, headers.user.uuid, headers.device.atype, event.date, headers.ip, &conn).await?;
                 }
             }
             _ => {
                 if let Some(cipher_uuid) = event.cipher_id
-                    && let Some(cipher) = Cipher::get(&conn, cipher_uuid).await?
+                    && let Some(cipher) = Cipher::get_for_user(&conn, headers.user.uuid, cipher_uuid).await?
                     && let Some(org_uuid) = cipher.organization_uuid
                 {
                     log_event(event.r#type, cipher_uuid, org_uuid, headers.user.uuid, headers.device.atype, event.date, headers.ip, &conn).await?;
@@ -377,5 +379,21 @@ mod tests {
                 assert!(log.iter().any(|e| e["type"] == atype && e[key] == **id), "{key} {atype}: {log:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn outsiders_cannot_report_events() {
+        let (owner, org_id, cipher_id) = org_with_cipher().await;
+        let report = |date: &str| json!([{ "type": 1107, "cipherId": cipher_id, "date": date }, { "type": 1602, "organizationId": org_id, "date": date }]);
+        let count = async || {
+            let events = owner.get(&format!("/api/organizations/{org_id}/events{}", range_query())).await.json();
+            let types: Vec<i64> = events["data"].as_array().unwrap().iter().filter_map(|e| e["type"].as_i64()).collect();
+            types.iter().filter(|t| [1107, 1602].contains(t)).count()
+        };
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        TestClient::register_and_login().await.post("/events/collect", report(&now)).await.assert_ok();
+        assert_eq!(count().await, 0);
+        owner.post("/events/collect", report(&now)).await.assert_ok();
+        assert_eq!(count().await, 2);
     }
 }
