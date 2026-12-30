@@ -20,6 +20,7 @@ public: http://localhost:10899
 # Do not rate-limit logins during tests: the whole suite hammers 127.0.0.1.
 login_ratelimit_seconds: 1
 login_ratelimit_max_burst: 1000000
+unauthenticated_ratelimit_max_burst: 1000000
 admin_ratelimit_max_burst: 1000000
 
 # plaintext admin password is "test"

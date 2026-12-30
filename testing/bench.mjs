@@ -37,6 +37,7 @@ public: ${url}
 web_vault_enabled: false
 org_groups_enabled: true
 login_ratelimit_max_burst: 1000000
+unauthenticated_ratelimit_max_burst: 1000000
 password_iterations: 100000
 `,
   );

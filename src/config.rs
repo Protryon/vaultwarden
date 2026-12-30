@@ -441,6 +441,12 @@ pub struct AdvancedConfig {
     /// Max burst size for login requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `login_ratelimit_seconds`. Note that this applies to both the login and the 2FA, so it's recommended to allow a burst size of at least 2
     #[serde(default = "default_int::<_, 10>")]
     pub login_ratelimit_max_burst: u32,
+    /// Seconds between unauthenticated requests |> Number of seconds, on average, between requests from the same IP address to any of the rate limited endpoints that need no login
+    #[serde(default = "default_int::<_, 60>")]
+    pub unauthenticated_ratelimit_seconds: u64,
+    /// Max burst size for unauthenticated requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `unauthenticated_ratelimit_seconds`. Several endpoints share it, so it needs to be more lenient than the login one
+    #[serde(default = "default_int::<_, 50>")]
+    pub unauthenticated_ratelimit_max_burst: u32,
     /// Seconds between admin login requests |> Number of seconds, on average, between admin requests from the same IP address before rate limiting kicks in
     #[serde(default = "default_int::<_, 300>")]
     pub admin_ratelimit_seconds: u64,
@@ -594,6 +600,10 @@ fn validate_config(config: &Config) -> Result<()> {
         if config.smtp.is_none() {
             bail!("To enable email 2FA, a mail transport must be configured");
         }
+    }
+
+    if config.advanced.unauthenticated_ratelimit_seconds < 1 || config.advanced.unauthenticated_ratelimit_max_burst < 1 {
+        bail!("`UNAUTHENTICATED_RATELIMIT_SECONDS` and `UNAUTHENTICATED_RATELIMIT_MAX_BURST` must be at least 1");
     }
 
     // Check if the icon redirect code is valid

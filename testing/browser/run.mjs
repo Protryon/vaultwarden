@@ -96,6 +96,7 @@ public: ${publicUrl(servers[name])}
 web_vault: ${image ? '/web-vault' : vault}
 login_ratelimit_seconds: 1
 login_ratelimit_max_burst: 1000000
+unauthenticated_ratelimit_max_burst: 1000000
 password_iterations: 100000
 org_groups_enabled: true
 org_events_enabled: true

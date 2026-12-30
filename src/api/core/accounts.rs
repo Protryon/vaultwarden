@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     CONFIG,
     api::{PasswordData, ws_anonymous_subscriptions, ws_users},
-    auth::{ClientHeaders, Headers, decode_delete, decode_invite, decode_register_verify, decode_verify_email},
+    auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_register_verify, decode_verify_email},
     crypto,
     db::{AuthRequest, DB, Device, EmergencyAccess, EventType, Invitation, KeyId, User, UserKdfType, UserOrgStatus, UserOrganization},
     events::log_user_event,
@@ -93,6 +93,8 @@ struct AuthRequestRequest {
 }
 
 async fn post_auth_request(client_headers: ClientHeaders, data: Json<AuthRequestRequest>) -> Result<Json<Value>> {
+    crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
+
     let data = data.0;
     let conn = DB.get().await.ise()?;
 
@@ -179,6 +181,8 @@ async fn get_auth_request_response(
     Query(query): Query<AuthRequestResponseQuery>,
     client_headers: ClientHeaders,
 ) -> Result<Json<Value>> {
+    crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
+
     let conn = DB.get().await.ise()?;
     let Some(auth_request) = AuthRequest::find_by_uuid(&conn, uuid).await? else {
         err!("AuthRequest doesn't exist", "User not found")
@@ -445,7 +449,9 @@ fn enforce_password_hint_setting(password_hint: &Option<String>) -> Result<()> {
     Ok(())
 }
 
-pub async fn register(conn: AutoTxn, data: Json<RegisterData>) -> Result<Json<Value>> {
+pub async fn register(ip: ClientIp, conn: AutoTxn, data: Json<RegisterData>) -> Result<Json<Value>> {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+
     let mut data: RegisterData = data.0;
     let email = data.email.to_lowercase();
 
@@ -486,7 +492,8 @@ pub async fn register(conn: AutoTxn, data: Json<RegisterData>) -> Result<Json<Va
 
     let mut user = match User::find_by_email(&conn, &email).await? {
         Some(mut user) => {
-            if !user.password_hash.is_empty() {
+            // One that signs in with SSO has keys without having a password
+            if !user.password_hash.is_empty() || user.private_key.is_some() {
                 err!("Registration not allowed or user already exists")
             }
 
@@ -527,15 +534,7 @@ pub async fn register(conn: AutoTxn, data: Json<RegisterData>) -> Result<Json<Va
     // Make sure we don't leave a lingering invitation.
     Invitation::take(&conn, &email).await?;
 
-    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = data.credentials.kdf();
-    if let Some(kdf_type) = kdf_type {
-        user.client_kdf_type = kdf_type;
-    }
-    if let Some(kdf_iter) = kdf_iter {
-        user.client_kdf_iter = kdf_iter;
-    }
-    user.client_kdf_memory = kdf_mem;
-    user.client_kdf_parallelism = kdf_para;
+    set_kdf(&mut user, data.credentials.kdf())?;
 
     user.set_password(data.credentials.master_password_hash(), Some(data.credentials.user_key().to_string()), true, None, &conn).await?;
     user.password_hint = password_hint;
@@ -612,7 +611,9 @@ pub async fn register_verification_email_clicked(data: Json<RegisterVerification
 // is enabled and signups require verification, the token is emailed and we return 204;
 // otherwise (the common self-host case) we hand the token straight back so the client can
 // proceed to /accounts/register/finish. Ref: Bitwarden AccountsController.PostRegisterSendEmail.
-pub async fn register_send_verification_email(conn: AutoTxn, data: Json<RegisterVerificationData>) -> Result<Response> {
+pub async fn register_send_verification_email(ip: ClientIp, conn: AutoTxn, data: Json<RegisterVerificationData>) -> Result<Response> {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+
     let data: RegisterVerificationData = data.0;
     let email = data.email.to_lowercase();
 
@@ -656,20 +657,11 @@ pub async fn post_set_password(headers: Headers, data: Json<SetPasswordData>) ->
     data.credentials.validate(&user.email)?;
     let account_keys = data.account_keys.map(AccountKeysData::validate_v2).transpose()?;
 
-    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = data.credentials.kdf();
-    if let Some(kdf_iter) = kdf_iter {
-        user.client_kdf_iter = kdf_iter;
-    }
-    if let Some(kdf_type) = kdf_type {
-        user.client_kdf_type = kdf_type;
-    }
+    set_kdf(&mut user, data.credentials.kdf())?;
 
     //We need to allow revision-date to use the old security_timestamp
     let routes = ["revision_date"];
     let routes: Option<Vec<String>> = Some(routes.iter().map(ToString::to_string).collect());
-
-    user.client_kdf_memory = kdf_mem;
-    user.client_kdf_parallelism = kdf_para;
 
     user.set_password(data.credentials.master_password_hash(), Some(data.credentials.user_key().to_string()), false, routes, &conn).await?;
     user.password_hint = password_hint;
@@ -985,6 +977,44 @@ pub struct ChangeKdfData {
     new_credentials: NewCredentialsData,
 }
 
+/// Stores the settings the client derives its keys with, given as in [`MasterPasswordCredentials::kdf`].
+/// Clients refuse to log in with ones that make no sense, so those must never get into the database.
+fn set_kdf(user: &mut User, (kdf_type, iterations, memory, parallelism): (Option<i32>, Option<i32>, Option<i32>, Option<i32>)) -> Result<()> {
+    let kdf_type = kdf_type.unwrap_or(user.client_kdf_type);
+    let iterations = iterations.unwrap_or(user.client_kdf_iter);
+
+    match UserKdfType::from_repr(kdf_type) {
+        Some(UserKdfType::Pbkdf2) => {
+            if iterations < 100_000 {
+                err!("PBKDF2 KDF iterations must be at least 100000.")
+            }
+            user.client_kdf_memory = None;
+            user.client_kdf_parallelism = None;
+        }
+        Some(UserKdfType::Argon2id) => {
+            if iterations < 1 {
+                err!("Argon2 KDF iterations must be at least 1.")
+            }
+            match memory {
+                Some(15..=1024) => {}
+                Some(_) => err!("Argon2 memory must be between 15 MB and 1024 MB."),
+                None => err!("Argon2 memory parameter is required."),
+            }
+            match parallelism {
+                Some(1..=16) => {}
+                Some(_) => err!("Argon2 parallelism must be between 1 and 16."),
+                None => err!("Argon2 parallelism parameter is required."),
+            }
+            user.client_kdf_memory = memory;
+            user.client_kdf_parallelism = parallelism;
+        }
+        None => err!("Unknown KDF type"),
+    }
+    user.client_kdf_type = kdf_type;
+    user.client_kdf_iter = iterations;
+    Ok(())
+}
+
 pub async fn post_kdf(headers: Headers, data: Json<ChangeKdfData>) -> Result<()> {
     let data: ChangeKdfData = data.0;
     let mut user = headers.user;
@@ -998,36 +1028,7 @@ pub async fn post_kdf(headers: Headers, data: Json<ChangeKdfData>) -> Result<()>
         err!("The KDF settings are missing")
     };
 
-    if kdf.kdf == UserKdfType::Pbkdf2 as i32 && kdf.kdf_iterations < 100_000 {
-        err!("PBKDF2 KDF iterations must be at least 100000.")
-    }
-
-    if kdf.kdf == UserKdfType::Argon2id as i32 {
-        if kdf.kdf_iterations < 1 {
-            err!("Argon2 KDF iterations must be at least 1.")
-        }
-        if let Some(m) = kdf.kdf_memory {
-            if !(15..=1024).contains(&m) {
-                err!("Argon2 memory must be between 15 MB and 1024 MB.")
-            }
-            user.client_kdf_memory = kdf.kdf_memory;
-        } else {
-            err!("Argon2 memory parameter is required.")
-        }
-        if let Some(p) = kdf.kdf_parallelism {
-            if !(1..=16).contains(&p) {
-                err!("Argon2 parallelism must be between 1 and 16.")
-            }
-            user.client_kdf_parallelism = kdf.kdf_parallelism;
-        } else {
-            err!("Argon2 parallelism parameter is required.")
-        }
-    } else {
-        user.client_kdf_memory = None;
-        user.client_kdf_parallelism = None;
-    }
-    user.client_kdf_iter = kdf.kdf_iterations;
-    user.client_kdf_type = kdf.kdf;
+    set_kdf(&mut user, (Some(kdf.kdf), Some(kdf.kdf_iterations), kdf.kdf_memory, kdf.kdf_parallelism))?;
     let conn = DB.get().await.ise()?;
     user.set_password(&new.master_password_hash, Some(new.key), true, None, &conn).await?;
 
@@ -1049,9 +1050,7 @@ pub async fn post_sstamp(headers: Headers, conn: AutoTxn, data: Json<PasswordDat
     let data: PasswordData = data.0;
     let mut user = headers.user;
 
-    if data.master_password_hash.as_ref().map(|x| !user.check_valid_password(x)).unwrap_or(false) {
-        err!("Invalid password")
-    }
+    user.check_valid_password_data(&data)?;
 
     Device::delete_all_by_user(&conn, user.uuid).await?;
     user.reset_security_stamp(&conn).await?;
@@ -1114,6 +1113,9 @@ pub struct ChangeEmailData {
 }
 
 pub async fn post_email(headers: Headers, data: Json<ChangeEmailData>) -> Result<()> {
+    // The code from the email has only six digits
+    crate::ratelimit::check_limit_login(&headers.ip)?;
+
     let data: ChangeEmailData = data.0;
     let mut user = headers.user;
 
@@ -1140,7 +1142,7 @@ pub async fn post_email(headers: Headers, data: Json<ChangeEmailData>) -> Result
         // Only check the token if we sent out an email...
         match user.email_new_token {
             Some(ref val) => {
-                if *val != data.token {
+                if !crypto::ct_eq(val, &data.token) {
                     err!("Token mismatch");
                 }
             }
@@ -1216,7 +1218,9 @@ pub struct DeleteRecoverData {
     email: String,
 }
 
-pub async fn post_delete_recover(data: Json<DeleteRecoverData>) -> Result<()> {
+pub async fn post_delete_recover(ip: ClientIp, data: Json<DeleteRecoverData>) -> Result<()> {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+
     let data: DeleteRecoverData = data.0;
 
     if CONFIG.mail_enabled() {
@@ -1287,7 +1291,9 @@ pub struct PasswordHintData {
     email: String,
 }
 
-pub async fn password_hint(data: Json<PasswordHintData>) -> Result<()> {
+pub async fn password_hint(ip: ClientIp, data: Json<PasswordHintData>) -> Result<()> {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+
     if !CONFIG.mail_enabled() && !CONFIG.settings.show_password_hint {
         err!("This server is not configured to provide password hints.");
     }
@@ -1334,7 +1340,9 @@ pub struct PreloginData {
     email: String,
 }
 
-pub async fn prelogin(data: Json<PreloginData>) -> Result<Json<Value>> {
+pub async fn prelogin(ip: ClientIp, data: Json<PreloginData>) -> Result<Json<Value>> {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+
     let data: PreloginData = data.0;
     let conn = DB.get().await.ise()?;
 
@@ -1492,7 +1500,9 @@ pub async fn put_device_token(Path(uuid): Path<Uuid>, headers: Headers, data: Js
     Ok(())
 }
 
-pub async fn put_clear_device_token(Path(uuid): Path<Uuid>) -> Result<()> {
+pub async fn put_clear_device_token(ip: ClientIp, Path(uuid): Path<Uuid>) -> Result<()> {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+
     // This only clears push token
     // https://github.com/bitwarden/core/blob/master/src/Api/Controllers/DevicesController.cs#L109
     // https://github.com/bitwarden/core/blob/master/src/Core/Services/Implementations/DeviceService.cs#L37

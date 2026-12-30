@@ -70,6 +70,17 @@ pub struct User {
     pub key_id: Option<KeyId>,
     /// `{"wrappedUserKey1", "wrappedUserKey2"}`, for sessions that still hold the v1 user key.
     pub v2_upgrade_token: Option<Value>,
+
+    /// What the row had when it was read, see [`User::save`]. `None` for a user that isn't stored yet.
+    stored: Option<StoredCredentials>,
+}
+
+/// The fields that must never go back to an earlier value.
+#[derive(Debug)]
+struct StoredCredentials {
+    password_hash: Vec<u8>,
+    akey: String,
+    security_stamp: Uuid,
 }
 
 /// What a v2 account has on top of the RSA key pair every account has. The signing key is wrapped
@@ -149,6 +160,11 @@ impl From<Row> for User {
             v2_keys: AccountKeysV2::from_row(&row),
             key_id: row.get::<_, Option<String>>("key_id").map(KeyId),
             v2_upgrade_token: row.get("v2_upgrade_token"),
+            stored: Some(StoredCredentials {
+                password_hash: row.get(4),
+                akey: row.get(8),
+                security_stamp: row.get(13),
+            }),
         }
     }
 }
@@ -218,6 +234,7 @@ impl User {
             v2_keys: None,
             key_id: None,
             v2_upgrade_token: None,
+            stored: None,
         }
     }
 
@@ -242,7 +259,8 @@ impl User {
 
     pub fn check_valid_recovery_code(&self, recovery_code: &str) -> bool {
         if let Some(ref totp_recover) = self.totp_recover {
-            crate::crypto::ct_eq(recovery_code, totp_recover.to_lowercase())
+            // Clients show the code in groups of four, so spaces and case don't matter
+            crate::crypto::ct_eq(recovery_code.replace(' ', "").to_lowercase(), totp_recover.to_lowercase())
         } else {
             false
         }
@@ -439,12 +457,16 @@ impl User {
         }))
     }
 
+    /// Writes the whole row, but only if the password, the user key and the security stamp are still
+    /// the ones that were read. Otherwise a request that overlaps with a password change or a key
+    /// rotation would put the old key back, and nothing could be decrypted anymore.
     pub async fn save(&mut self, conn: &Conn) -> Result<()> {
         if self.email.trim().is_empty() {
             return Err(Error::bad_request("User email can't be empty"));
         }
 
-        conn.execute(r"INSERT INTO users (uuid, enabled, created_at, verified_at, last_verifying_at, login_verify_count, name, email, akey, email_new, email_new_token, password_hash, salt, password_iterations, security_stamp, stamp_exception, password_hint, private_key, public_key, totp_secret, totp_recover, equivalent_domains, excluded_globals, client_kdf_type, client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id, force_password_reset, signed_public_key, signature_algorithm, signing_key, verifying_key, security_state, security_version, key_id, v2_upgrade_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39) ON CONFLICT (uuid) DO UPDATE
+        let stored = self.stored.as_ref();
+        let updated = conn.execute(r"INSERT INTO users (uuid, enabled, created_at, verified_at, last_verifying_at, login_verify_count, name, email, akey, email_new, email_new_token, password_hash, salt, password_iterations, security_stamp, stamp_exception, password_hint, private_key, public_key, totp_secret, totp_recover, equivalent_domains, excluded_globals, client_kdf_type, client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id, force_password_reset, signed_public_key, signature_algorithm, signing_key, verifying_key, security_state, security_version, key_id, v2_upgrade_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39) ON CONFLICT (uuid) DO UPDATE
         SET
         enabled = EXCLUDED.enabled,
         created_at = EXCLUDED.created_at,
@@ -483,7 +505,8 @@ impl User {
         security_state = EXCLUDED.security_state,
         security_version = EXCLUDED.security_version,
         key_id = EXCLUDED.key_id,
-        v2_upgrade_token = EXCLUDED.v2_upgrade_token", &[
+        v2_upgrade_token = EXCLUDED.v2_upgrade_token
+        WHERE users.password_hash = $40 AND users.akey = $41 AND users.security_stamp = $42", &[
             &self.uuid,
             &self.enabled,
             &self.created_at,
@@ -523,7 +546,18 @@ impl User {
             &self.v2_keys.as_ref().map(|k| k.security_version),
             &self.key_id.as_ref().map(|k| &k.0),
             &self.v2_upgrade_token,
+            &stored.map(|s| &s.password_hash),
+            &stored.map(|s| &s.akey),
+            &stored.map(|s| s.security_stamp),
         ]).await.ise()?;
+        if updated == 0 {
+            err_code!("The account was changed at the same time. Please try again.", axol::http::StatusCode::Conflict)
+        }
+        self.stored = Some(StoredCredentials {
+            password_hash: self.password_hash.clone(),
+            akey: self.akey.clone(),
+            security_stamp: self.security_stamp,
+        });
         self.flag_revision(conn).await.ise()?;
         Ok(())
     }
