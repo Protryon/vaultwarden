@@ -5309,7 +5309,7 @@ checksum = "bfa6c38708f6257f1ec2ca7e5a11f9bbf58a27d7060078b6b333624968183d96"
 
 [[package]]
 name = "vaultwarden"
-version = "1.3.1"
+version = "1.4.0"
 dependencies = [
  "always_cell",
  "anyhow",
