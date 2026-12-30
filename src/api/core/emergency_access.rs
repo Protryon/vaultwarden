@@ -778,4 +778,27 @@ mod tests {
         grantor.master_password_hash = "flat".into();
         grantor.login().await;
     }
+
+    #[tokio::test]
+    async fn contact_opens_an_attachment_until_removed() {
+        let grantor = TestClient::register_and_login().await;
+        let contact = TestClient::register_and_login().await;
+        let id = grantor.create_login_cipher("2.item|mac").await["id"].as_str().unwrap().to_string();
+        let parts = [("key", None, &b"2.key|mac"[..]), ("data", Some("2.file|mac"), &b"content"[..])];
+        let item = grantor.post_multipart(&format!("/api/ciphers/{id}/attachment"), &parts).await.json();
+        let attachment = item["attachments"][0]["id"].as_str().unwrap().to_string();
+
+        let access = format!("/api/emergency-access/{}", grantor.add_emergency_contact(&contact, 0).await);
+        let file = format!("{access}/{id}/attachment/{attachment}");
+        contact.get(&file).await.assert_status(400);
+        contact.post(&format!("{access}/initiate"), json!(null)).await.assert_ok();
+        contact.get(&file).await.assert_status(400);
+        grantor.post(&format!("{access}/approve"), json!(null)).await.assert_ok();
+        assert_eq!(contact.get(&file).await.json()["id"], attachment);
+        // Only a pending invitation can be sent again
+        grantor.post(&format!("{access}/reinvite"), json!(null)).await.assert_status(400);
+
+        grantor.post(&format!("{access}/delete"), json!(null)).await.assert_ok();
+        contact.get(&file).await.assert_status(400);
+    }
 }

@@ -870,10 +870,6 @@ mod tests {
             }
         }
 
-        // The legacy endpoint can't carry the v2 keys.
-        let legacy = json!({ "ciphers": [], "folders": [], "key": "2.k|mac", "privateKey": "2.p|mac", "masterPasswordHash": client.master_password_hash });
-        client.post("/api/accounts/key", legacy).await.assert_status(400);
-
         client.post(ROTATE, valid).await.assert_ok();
     }
 

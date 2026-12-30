@@ -144,7 +144,9 @@ async fn hibp_breach(
     Query(HibpQuery {
         username,
     }): Query<HibpQuery>,
+    _headers: Headers,
 ) -> Result<Json<Value>> {
+    let username: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
     let url = format!("https://haveibeenpwned.com/api/v3/breachedaccount/{username}?truncateResponse=false&includeUnverified=false");
 
     if let Some(api_key) = &CONFIG.settings.hibp_api_key {
@@ -292,6 +294,40 @@ mod tests {
             let resp = client.get(path).await;
             resp.assert_ok();
             assert_eq!(resp.json()["data"], serde_json::json!([]), "{path}");
+        }
+    }
+
+    /// With the API key of the server, so not for everybody
+    #[tokio::test]
+    async fn breach_report_needs_a_login() {
+        TestClient::new().await.get("/api/hibp/breach?username=a@test.example").await.assert_status(401);
+        let client = TestClient::register_and_login().await;
+        let report = client.get("/api/hibp/breach?username=a%2F..%2F@test.example").await;
+        report.assert_ok();
+        assert_eq!(report.json()[0]["name"], "HaveIBeenPwned");
+    }
+
+    #[tokio::test]
+    async fn small_lists_and_device_tokens() {
+        let client = TestClient::register_and_login().await;
+        for path in ["/api/tasks", "/api/plans", "/api/plans/", "/api/plans/sales-tax-rates"] {
+            assert!(client.get(path).await.json()["data"].is_array(), "{path}");
+        }
+        let device = format!("/api/devices/identifier/{}", client.device_id);
+        client.put(&format!("{device}/token"), serde_json::json!({ "pushToken": "x" })).await.assert_ok();
+        client.put(&format!("{device}/clear-token"), serde_json::json!(null)).await.assert_ok();
+    }
+
+    #[tokio::test]
+    async fn equivalent_domains_are_kept() {
+        let client = TestClient::register_and_login().await;
+        let body = serde_json::json!({ "equivalentDomains": [["a.example", "b.example"]], "excludedGlobalEquivalentDomains": [2] });
+        client.put("/api/settings/domains", body).await.assert_ok();
+        let domains = client.get("/api/sync").await.json()["domains"].clone();
+        assert_eq!(domains["equivalentDomains"], serde_json::json!([["a.example", "b.example"]]));
+        let globals = client.get("/api/settings/domains").await.json()["globalEquivalentDomains"].clone();
+        for global in globals.as_array().unwrap() {
+            assert_eq!(global["excluded"], global["type"] == 2, "{global}");
         }
     }
 }

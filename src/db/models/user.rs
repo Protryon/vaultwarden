@@ -546,8 +546,10 @@ impl User {
         Ok(conn.query(sql, &[&organization_uuid]).await.ise()?.into_iter().map(|x| x.into()).collect())
     }
 
+    /// Addresses are stored in lower case. The one as given is for accounts from before that was so.
     pub async fn find_by_email(conn: &Conn, email: &str) -> Result<Option<Self>> {
-        Ok(conn.query_opt(r"SELECT * FROM users WHERE email = $1", &[&email]).await.ise()?.map(Into::into))
+        let sql = r"SELECT * FROM users WHERE email = $1 OR email = $2 ORDER BY email = $1 DESC LIMIT 1";
+        Ok(conn.query_opt(sql, &[&email.to_lowercase(), &email]).await.ise()?.map(Into::into))
     }
 
     pub async fn find_by_external_id(conn: &Conn, id: &str) -> Result<Option<Self>> {

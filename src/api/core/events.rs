@@ -354,4 +354,28 @@ mod tests {
         let resp = outsider.get(&format!("/api/organizations/{org_id}/events{}", range_query())).await;
         assert!(resp.status >= 400, "non-admin should not read org events, got {}: {}", resp.status, resp.body);
     }
+
+    #[tokio::test]
+    async fn deletions_stay_in_the_log() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let org = format!("/api/organizations/{org_id}");
+        let collection = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let item = owner.create_org_cipher(&org_id, &collection, "2.item|mac").await["id"].as_str().unwrap().to_string();
+        let group = json!({ "name": "G", "accessAll": false, "collections": [], "users": [] });
+        let group = owner.post(&format!("{org}/groups"), group).await.json()["id"].as_str().unwrap().to_string();
+
+        owner.delete(&format!("/api/ciphers/{item}")).await.assert_ok();
+        owner.delete(&format!("{org}/collections/{collection}")).await.assert_ok();
+        owner.delete(&format!("{org}/groups/{group}")).await.assert_ok();
+
+        let log = owner.get(&format!("{org}/events")).await.json();
+        let log = log["data"].as_array().unwrap();
+        // Created and deleted
+        for (key, id, types) in [("cipherId", &item, [1100, 1102]), ("collectionId", &collection, [1300, 1302]), ("groupId", &group, [1400, 1402])] {
+            for atype in types {
+                assert!(log.iter().any(|e| e["type"] == atype && e[key] == **id), "{key} {atype}: {log:?}");
+            }
+        }
+    }
 }

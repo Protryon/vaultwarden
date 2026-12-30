@@ -630,21 +630,12 @@ async fn delete_organization_collection(
     _delete_organization_collection(org_uuid, col_id, &headers, &conn).await
 }
 
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
-struct DeleteCollectionData {
-    id: String,
-    org_uuid: String,
-}
-
 async fn post_organization_collection_delete(
     Path(OrgColId {
         org_uuid,
         col_id,
     }): Path<OrgColId>,
     headers: ManagerHeaders,
-    _data: Json<DeleteCollectionData>,
 ) -> Result<()> {
     check_org_id(org_uuid, headers.org_id)?;
     let conn = DB.get().await.ise()?;
@@ -4439,5 +4430,87 @@ mod tests {
         for (key, value) in [("assigned", true), ("readOnly", false), ("manage", true), ("unmanaged", false)] {
             assert_eq!(details[key], value, "{key}: {details}");
         }
+    }
+
+    /// Other names of routes, which old clients use
+    #[tokio::test]
+    async fn older_routes_of_an_organization() {
+        let owner = TestClient::register_and_login().await;
+        let member = TestClient::register_and_login().await;
+        let stranger = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let org = format!("/api/organizations/{org_id}");
+        let collection = owner.create_org_collection(&org_id, "2.col|mac").await;
+        let user = owner.add_org_member_scoped(&org_id, &member, &[(&collection, false, false)]).await;
+        let status = async || owner.get(&format!("{org}/users/{user}")).await.json()["status"].clone();
+
+        for (off, on, body) in
+            [(format!("{user}/deactivate"), format!("{user}/activate"), json!({})), ("deactivate".into(), "activate".into(), json!({ "ids": [user] }))]
+        {
+            owner.put(&format!("{org}/users/{off}"), body.clone()).await.assert_ok();
+            assert_eq!(status().await, -1, "{off}");
+            owner.put(&format!("{org}/users/{on}"), body).await.assert_ok();
+            assert_eq!(status().await, 2, "{on}");
+        }
+
+        let has_collection = async || member.get("/api/sync").await.json()["collections"].as_array().unwrap().iter().any(|c| c["id"] == *collection);
+        assert!(has_collection().await);
+        owner.post(&format!("{org}/collections/{collection}/delete-user/{user}"), json!(null)).await.assert_ok();
+        assert!(!has_collection().await);
+
+        let in_groups = async || owner.get(&format!("{org}/users/{user}/groups")).await.json().as_array().unwrap().len();
+        let body = json!({ "name": "G", "accessAll": false, "collections": [], "users": [user] });
+        let group = owner.post(&format!("{org}/groups"), body).await.json()["id"].as_str().unwrap().to_string();
+        assert_eq!(in_groups().await, 1);
+        owner.post(&format!("{org}/groups/{group}/delete-user/{user}"), json!(null)).await.assert_ok();
+        assert_eq!(in_groups().await, 0);
+        owner.put(&format!("{org}/users/{user}/groups"), json!({ "groupIds": [group] })).await.assert_ok();
+        assert_eq!(in_groups().await, 1);
+        owner.delete(&format!("{org}/groups/{group}/user/{user}")).await.assert_ok();
+        assert_eq!(in_groups().await, 0);
+        owner.post(&format!("{org}/groups/{group}/delete"), json!(null)).await.assert_ok();
+        assert_eq!(owner.get(&format!("{org}/groups")).await.json()["data"], json!([]));
+
+        assert_eq!(member.get(&format!("{org}/public-key")).await.json()["publicKey"], "orgpub");
+        assert_eq!(member.get(&format!("{org}/auto-enroll-status")).await.json()["resetPasswordEnabled"], false);
+        for path in ["public-key", "auto-enroll-status"] {
+            stranger.get(&format!("{org}/{path}")).await.assert_status(404);
+        }
+        member.get(&format!("{org}/policies/master-password")).await.assert_status(404);
+        owner.put(&format!("{org}/policies/1"), json!({ "type": 1, "enabled": true, "data": { "minLength": 12 } })).await.assert_ok();
+        assert_eq!(member.get(&format!("{org}/policies/master-password")).await.json()["data"]["minLength"], 12);
+        assert_eq!(owner.get(&format!("{org}/policies/invited-user?userId={user}")).await.json()["data"].as_array().unwrap().len(), 1);
+        member.get(&format!("{org}/policies/invited-user?userId={user}")).await.assert_status(400);
+        for path in ["tax", "billing/vnext/warnings"] {
+            owner.get(&format!("{org}/{path}")).await.assert_ok();
+        }
+
+        let password = json!({ "masterPasswordHash": owner.master_password_hash });
+        let key = owner.post(&format!("{org}/api-key"), password.clone()).await.json()["apiKey"].clone();
+        let rotated = owner.post(&format!("{org}/rotate-api-key"), password.clone()).await.json()["apiKey"].clone();
+        assert!(key.is_string() && rotated.is_string() && key != rotated);
+        member.post(&format!("{org}/api-key"), json!({ "masterPasswordHash": member.master_password_hash })).await.assert_status(400);
+
+        owner.post(&format!("{org}/collections/{collection}/delete"), json!({ "id": collection, "orgId": org_id })).await.assert_ok();
+        owner.get(&format!("{org}/collections/{collection}/details")).await.assert_status(400);
+        owner.post(&format!("{org}/users/{user}/delete"), json!(null)).await.assert_ok();
+        assert_eq!(member.get("/api/sync").await.json()["profile"]["organizations"], json!([]));
+        owner.post(&format!("{org}/delete"), json!({ "masterPasswordHash": "wrong" })).await.assert_status(400);
+        owner.post(&format!("{org}/delete"), password).await.assert_ok();
+        assert_eq!(owner.get("/api/sync").await.json()["profile"]["organizations"], json!([]));
+    }
+
+    /// Keys are added once, to an organization from before they existed
+    #[tokio::test]
+    async fn organization_keys_are_set_once() {
+        let owner = TestClient::register_and_login().await;
+        let org_id = owner.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let keys = json!({ "encryptedPrivateKey": "2.new|mac", "publicKey": "newpub" });
+        let url = format!("/api/organizations/{org_id}/keys");
+        owner.post(&url, keys.clone()).await.assert_status(400);
+        let id = org_id.parse::<uuid::Uuid>().unwrap();
+        owner.sql("UPDATE organizations SET private_key = NULL, public_key = NULL WHERE uuid = $1", &[&id]).await;
+        owner.post(&url, keys).await.assert_ok();
+        assert_eq!(owner.get(&format!("/api/organizations/{org_id}/public-key")).await.json()["publicKey"], "newpub");
     }
 }

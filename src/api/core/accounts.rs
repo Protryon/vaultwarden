@@ -9,10 +9,10 @@ use uuid::Uuid;
 
 use crate::{
     CONFIG,
-    api::{PasswordData, UpdateType, ws_anonymous_subscriptions, ws_users},
+    api::{PasswordData, ws_anonymous_subscriptions, ws_users},
     auth::{ClientHeaders, Headers, decode_delete, decode_invite, decode_register_verify, decode_verify_email},
     crypto,
-    db::{AuthRequest, Cipher, DB, Device, EmergencyAccess, EventType, Folder, Invitation, KeyId, User, UserKdfType, UserOrgStatus, UserOrganization},
+    db::{AuthRequest, DB, Device, EmergencyAccess, EventType, Invitation, KeyId, User, UserKdfType, UserOrgStatus, UserOrganization},
     events::log_user_event,
     mail,
     push::{register_push_device, unregister_push_device},
@@ -38,7 +38,6 @@ pub fn route(router: Router) -> Router {
         .put("/accounts/update-temp-password", put_update_temp_password)
         .post("/accounts/verify-password", verify_password)
         .post("/accounts/kdf", post_kdf)
-        .post("/accounts/key", post_rotatekey)
         .post("/accounts/security-stamp", post_sstamp)
         .post("/accounts/email-token", post_email_token)
         .post("/accounts/email", post_email)
@@ -964,14 +963,7 @@ pub async fn post_password(headers: Headers, data: Json<ChangePassData>) -> Resu
 
     log_user_event(EventType::UserChangedPassword, user.uuid, headers.device.atype, Utc::now(), headers.ip, &mut conn).await?;
 
-    user.set_password(
-        &new.master_password_hash,
-        Some(new.key),
-        true,
-        Some(vec![String::from("post_rotatekey"), String::from("get_contacts"), String::from("get_public_keys")]),
-        &conn,
-    )
-    .await?;
+    user.set_password(&new.master_password_hash, Some(new.key), true, Some(vec![String::from("get_contacts"), String::from("get_public_keys")]), &conn).await?;
 
     user.save(&conn).await?;
 
@@ -1053,82 +1045,6 @@ pub struct UpdateFolderData {
     pub name: String,
 }
 
-use super::ciphers::CipherData;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeyData {
-    ciphers: Vec<CipherData>,
-    folders: Vec<UpdateFolderData>,
-    key: String,
-    private_key: String,
-    master_password_hash: String,
-}
-
-pub async fn post_rotatekey(mut conn: AutoTxn, headers: Headers, data: Json<KeyData>) -> Result<()> {
-    let data: KeyData = data.0;
-
-    if !headers.user.check_valid_password(&data.master_password_hash) {
-        err!("Invalid password")
-    }
-    // This request can't carry the signature keys, which would stay wrapped with the old user key.
-    if headers.user.v2_keys.is_some() {
-        err!("This client is too old to rotate the keys of this account. Please update it.")
-    }
-
-    // Validate the import before continuing
-    // Bitwarden does not process the import if there is one item invalid.
-    // Since we check for the size of the encrypted note length, we need to do that here to pre-validate it.
-    // TODO: See if we can optimize the whole cipher adding/importing and prevent duplicate code and checks.
-    Cipher::validate_cipher_data(&data.ciphers)?;
-
-    let user_uuid = headers.user.uuid;
-
-    // Update folder data
-    for folder_data in data.folders {
-        let mut saved_folder = match Folder::get_with_user(&conn, folder_data.id, user_uuid).await? {
-            Some(folder) => folder,
-            None => err!("Folder doesn't exist"),
-        };
-
-        saved_folder.name = folder_data.name;
-        saved_folder.save(&conn).await?
-    }
-
-    // Update cipher data
-    use super::ciphers::update_cipher_from_data;
-
-    for cipher_data in data.ciphers {
-        let mut saved_cipher = match Cipher::get_for_user_writable(&conn, user_uuid, cipher_data.id.ok_or(Error::NotFound)?).await? {
-            Some(cipher) => cipher,
-            None => err!("Cipher doesn't exist"),
-        };
-
-        // Prevent triggering cipher updates via WebSockets by settings UpdateType::None
-        // The user sessions are invalidated because all the ciphers were re-encrypted and thus triggering an update could cause issues.
-        // We force the users to logout after the user has been saved to try and prevent these issues.
-        update_cipher_from_data(&mut saved_cipher, cipher_data, &headers, false, &mut conn, UpdateType::None).await?
-    }
-
-    // Update user data
-    let mut user = headers.user;
-
-    user.akey = data.key;
-    user.key_id = None;
-    user.private_key = Some(data.private_key);
-    user.reset_security_stamp(&conn).await?;
-
-    user.save(&conn).await?;
-
-    // Prevent loging out the client where the user requested this endpoint from.
-    // If you do logout the user it will causes issues at the client side.
-    // Adding the device uuid will prevent this.
-    ws_users().send_logout(&user, &conn, Some(headers.device.uuid)).await?;
-
-    conn.commit().await?;
-    Ok(())
-}
-
 pub async fn post_sstamp(headers: Headers, conn: AutoTxn, data: Json<PasswordData>) -> Result<()> {
     let data: PasswordData = data.0;
     let mut user = headers.user;
@@ -1164,21 +1080,22 @@ pub async fn post_email_token(headers: Headers, data: Json<EmailTokenData>) -> R
     }
     let conn = DB.get().await.ise()?;
 
-    if User::find_by_email(&conn, &data.new_email).await?.is_some() {
+    let new_email = data.new_email.trim().to_lowercase();
+    if User::find_by_email(&conn, &new_email).await?.is_some_and(|other| other.uuid != user.uuid || other.email == new_email) {
         err!("Email already in use");
     }
 
-    if !CONFIG.is_email_domain_allowed(&data.new_email) {
+    if !CONFIG.is_email_domain_allowed(&new_email) {
         err!("Email domain not allowed");
     }
 
     let token = crypto::generate_email_token(6);
 
     if CONFIG.mail_enabled() {
-        mail::send_change_email(&data.new_email, &token).await?;
+        mail::send_change_email(&new_email, &token).await?;
     }
 
-    user.email_new = Some(data.new_email);
+    user.email_new = Some(new_email);
     user.email_new_token = Some(token);
     user.save(&conn).await?;
     Ok(())
@@ -1205,13 +1122,14 @@ pub async fn post_email(headers: Headers, data: Json<ChangeEmailData>) -> Result
     }
     let conn = DB.get().await.ise()?;
 
-    if User::find_by_email(&conn, &data.new_email).await?.is_some() {
+    let new_email = data.new_email.trim().to_lowercase();
+    if User::find_by_email(&conn, &new_email).await?.is_some_and(|other| other.uuid != user.uuid || other.email == new_email) {
         err!("Email already in use");
     }
 
     match user.email_new {
         Some(ref val) => {
-            if val != &data.new_email {
+            if val.to_lowercase() != new_email {
                 err!("Email change mismatch");
             }
         }
@@ -1233,7 +1151,7 @@ pub async fn post_email(headers: Headers, data: Json<ChangeEmailData>) -> Result
         user.verified_at = None;
     }
 
-    user.email = data.new_email;
+    user.email = new_email;
     user.email_new = None;
     user.email_new_token = None;
 
@@ -2358,5 +2276,60 @@ mod tests {
         let mut registered = anon;
         registered.register().await;
         registered.post(clicked, json!({ "email": registered.email, "emailVerificationToken": token.json() })).await.assert_status(400);
+    }
+
+    /// Mail is off in the tests, so any code will do
+    #[tokio::test]
+    async fn change_email() {
+        let mut client = TestClient::register_and_login().await;
+        let taken = TestClient::register_and_login().await;
+        let token = |email: &str| json!({ "newEmail": email, "masterPasswordHash": client.master_password_hash });
+        client.post("/api/accounts/email-token", token(&taken.email.to_uppercase())).await.assert_status(400);
+
+        // Typed with capitals, which used to be stored like that. No login found the account anymore.
+        let new_email = format!("New-{}", client.email.to_uppercase());
+        client.post("/api/accounts/email-token", token(&new_email)).await.assert_ok();
+        let body = |email: &str| json!({ "newEmail": email, "masterPasswordHash": client.master_password_hash, "newMasterPasswordHash": "new-hash", "key": "2.new|mac", "token": 123456 });
+        client.post("/api/accounts/email", body(&taken.email)).await.assert_status(400);
+        client.post("/api/accounts/email", body("else@test.example")).await.assert_status(400);
+        client.post("/api/accounts/email", body(&new_email)).await.assert_ok();
+
+        client.get("/api/accounts/profile").await.assert_status(401);
+        client.email = new_email;
+        client.master_password_hash = "new-hash".to_string();
+        client.login().await;
+        assert_eq!(client.get("/api/accounts/profile").await.json()["email"], client.email.to_lowercase());
+    }
+
+    #[tokio::test]
+    async fn delete_account_needs_the_password() {
+        let client = TestClient::register_and_login().await;
+        let id = client.create_login_cipher("2.item|mac").await["id"].as_str().unwrap().to_string();
+        client.delete_json("/api/accounts", json!({ "masterPasswordHash": "wrong" })).await.assert_status(400);
+        client.get(&format!("/api/ciphers/{id}")).await.assert_ok();
+        client.delete_json("/api/accounts", json!({ "masterPasswordHash": client.master_password_hash })).await.assert_ok();
+        client.get("/api/accounts/profile").await.assert_status(401);
+    }
+
+    /// Without mail there is no other way to show that somebody owns the address
+    #[tokio::test]
+    async fn mail_only_requests_are_refused() {
+        let client = TestClient::register_and_login().await;
+        client.post("/api/accounts/verify-email", json!(null)).await.assert_status(400);
+        let anon = TestClient::new().await;
+        anon.post("/api/accounts/delete-recover", json!({ "email": client.email })).await.assert_status(400);
+        let body = json!({ "userId": client.user_id.unwrap(), "token": "x.y.z" });
+        anon.post("/api/accounts/delete-recover-token", body.clone()).await.assert_status(400);
+        anon.post("/api/accounts/verify-email-token", body).await.assert_status(400);
+        let hint = anon.post("/api/accounts/password-hint", json!({ "email": client.email })).await;
+        hint.assert_status(400);
+        client.get("/api/accounts/profile").await.assert_ok();
+    }
+
+    /// It knew nothing of Sends and emergency contacts, which were lost with the old key
+    #[tokio::test]
+    async fn old_key_rotation_is_gone() {
+        let client = TestClient::register_and_login().await;
+        client.post("/api/accounts/key", json!({})).await.assert_status(404);
     }
 }

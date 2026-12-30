@@ -2361,4 +2361,53 @@ mod tests {
         }
         member.post("/api/ciphers/bulk-collections", body(&ids[2], &hidden)).await.assert_ok();
     }
+
+    /// Other names of routes, which the admin console and old clients use
+    #[tokio::test]
+    async fn admin_routes_of_an_item() {
+        let client = TestClient::register_and_login().await;
+        let org_id = client.create_org("Org").await["id"].as_str().unwrap().to_string();
+        let (a, b) = (client.create_org_collection(&org_id, "2.a|mac").await, client.create_org_collection(&org_id, "2.b|mac").await);
+        let id = client.create_org_cipher(&org_id, &a, "2.item|mac").await["id"].as_str().unwrap().to_string();
+        let item = format!("/api/ciphers/{id}");
+        let get = async || client.get(&format!("{item}/admin")).await.json();
+
+        client.put(&format!("{item}/collections-admin"), json!({ "collectionIds": [b] })).await.assert_ok();
+        assert_eq!(get().await["collectionIds"], json!([b]));
+        client.put(&format!("{item}/shared-folders"), json!({ "sharedFolderIds": [a] })).await.assert_ok();
+        assert_eq!(get().await["collectionIds"], json!([a]));
+
+        for remove in ["admin", "delete-admin", "delete"] {
+            let parts = [("key", None, &b"2.key|mac"[..]), ("data", Some("2.file|mac"), &b"content"[..])];
+            client.post_multipart(&format!("{item}/attachment-admin"), &parts).await.assert_ok();
+            let attachment = get().await["attachments"][0]["id"].as_str().unwrap().to_string();
+            let path = format!("{item}/attachment/{attachment}");
+            client.get(&format!("{path}/admin")).await.assert_ok();
+            // Encrypted again when its item moves to an organization
+            client.post_multipart(&format!("{path}/share"), &parts).await.assert_ok();
+            let attachments = get().await["attachments"].clone();
+            assert_eq!(attachments.as_array().unwrap().len(), 1, "{attachments}");
+            let path = format!("{item}/attachment/{}", attachments[0]["id"].as_str().unwrap());
+            match remove {
+                "admin" => client.delete(&format!("{path}/admin")).await,
+                _ => client.post(&format!("{path}/{remove}"), json!(null)).await,
+            }
+            .assert_ok();
+            assert!(get().await["attachments"].is_null(), "{remove}");
+        }
+
+        client.put(&format!("{item}/delete-admin"), json!(null)).await.assert_ok();
+        assert!(!get().await["deletedDate"].is_null());
+        client.put(&format!("{item}/restore-admin"), json!(null)).await.assert_ok();
+        assert!(get().await["deletedDate"].is_null());
+        client.put("/api/ciphers/delete-admin", json!({ "ids": [id] })).await.assert_ok();
+        client.put("/api/ciphers/restore-admin", json!({ "ids": [id] })).await.assert_ok();
+        assert!(get().await["deletedDate"].is_null());
+        client.post(&format!("{item}/delete-admin"), json!(null)).await.assert_ok();
+        client.get(&item).await.assert_status(400);
+
+        let folder = client.create_folder("2.folder|mac").await;
+        client.post(&format!("/api/folders/{folder}/delete"), json!(null)).await.assert_ok();
+        assert_eq!(client.get("/api/folders").await.json()["data"], json!([]));
+    }
 }
