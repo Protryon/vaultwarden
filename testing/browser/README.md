@@ -22,12 +22,14 @@ listed in `expected404` in [`lib.mjs`](lib.mjs), even if the web vault hid that.
 
 `output/` holds the log and the screenshots of each flow, the mails and the logs of the servers.
 
-| Variable    | Default                       |                                     |
-| ----------- | ----------------------------- | ----------------------------------- |
-| `SERVER`    | `target/debug/vaultwarden`    | the binary to test                  |
-| `IMAGE`     |                               | a Docker image to test instead      |
-| `WEB_VAULT` | the one that `Dockerfile` has | folder with a web vault             |
-| `JOBS`      | half of the cores             | how many flows run at the same time |
+| Variable          | Default                       |                                     |
+| ----------------- | ----------------------------- | ----------------------------------- |
+| `SERVER`          | `target/debug/vaultwarden`    | the binary to test                  |
+| `IMAGE`           |                               | a Docker image to test instead      |
+| `WEB_VAULT`       | the one that `Dockerfile` has | folder with a web vault             |
+| `JOBS`            | half of the cores             | how many flows run at the same time |
+| `VW_TEST_DB_PORT` | `5433`                        | port of the Postgres server         |
+| `DB_CONTAINER`    | `vaultwarden-test-postgres`   | its container                       |
 
 The runner creates the databases `vw_web_vault` and `vw_web_vault_flags` anew each time, and uses the
 ports 10897, 10898, 11897 and 11898.

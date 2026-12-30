@@ -7,8 +7,8 @@
     "format": "prettier --write ."
   },
   "devDependencies": {
-    "playwright": "1.61.1",
-    "prettier": "3.6.2"
+    "playwright": "1.66.1",
+    "prettier": "3.10.3"
   },
   "prettier": {
     "printWidth": 140,

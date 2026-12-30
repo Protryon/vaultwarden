@@ -26,7 +26,7 @@ const quietSince = new Map();
 /** Waits until the page has loaded its data. Lists that load again drop a selection or an open menu. */
 export async function settle(page) {
   await page.waitForTimeout(200);
-  for (const end = Date.now() + 5000; Date.now() < end && Date.now() - quietSince.get(page)() < 400; ) await page.waitForTimeout(50);
+  for (const end = Date.now() + 5000; Date.now() < end && Date.now() - quietSince.get(page)() < 400;) await page.waitForTimeout(50);
 }
 
 /** Opens a browser of its own. `log` collects everything that went wrong in it. */

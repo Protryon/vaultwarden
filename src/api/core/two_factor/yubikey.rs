@@ -79,13 +79,12 @@ fn get_yubico_credentials() -> Result<(Option<String>, String, String)> {
 async fn verify_yubikey_otp(otp: String) -> Result<()> {
     let (server, yubico_id, yubico_secret) = get_yubico_credentials()?;
 
-    let config = Config::default().set_client_id(yubico_id).set_key(yubico_secret);
-
-    match server {
-        Some(server) => tokio::task::spawn_blocking(move || verify(otp, config.set_api_hosts(vec![server]))).await.ise()?,
-        None => tokio::task::spawn_blocking(move || verify(otp, config)).await.ise()?,
+    let mut config = Config::default().set_client_id(yubico_id).set_key(yubico_secret).map_res("Invalid Yubico secret key")?;
+    if let Some(server) = server {
+        config = config.set_api_host(server);
     }
-    .map_res("Failed to verify OTP")?;
+
+    verify(otp, config).await.map_res("Failed to verify OTP")?;
     Ok(())
 }
 

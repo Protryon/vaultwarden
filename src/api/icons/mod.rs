@@ -203,7 +203,7 @@ enum DomainBlacklistReason {
 }
 
 use cached::proc_macro::cached;
-#[cached(key = "String", convert = r#"{ domain.to_string() }"#, size = 16, time = 60)]
+#[cached(key = "String", convert = r#"{ domain.to_string() }"#, max_size = 16, ttl_secs = 60)]
 async fn check_domain_blacklist_reason(domain: &str) -> Option<DomainBlacklistReason> {
     // First check the blacklist regex if there is a match.
     // This prevents the blocked domain(s) from being leaked via a DNS lookup.
@@ -872,15 +872,19 @@ impl Emitter for FaviconEmitter {
     // These will be skipped and ignored during the tokenization and iteration.
     fn emit_current_comment(&mut self) {}
     fn emit_current_doctype(&mut self) {}
+    fn emit_current_processing_instruction(&mut self) {}
     fn emit_eof(&mut self) {}
     fn emit_error(&mut self, _: html5gum::Error) {}
     fn emit_string(&mut self, _: &[u8]) {}
     fn init_comment(&mut self) {}
     fn init_doctype(&mut self) {}
+    fn init_processing_instruction(&mut self) {}
     fn push_comment(&mut self, _: &[u8]) {}
     fn push_doctype_name(&mut self, _: &[u8]) {}
     fn push_doctype_public_identifier(&mut self, _: &[u8]) {}
     fn push_doctype_system_identifier(&mut self, _: &[u8]) {}
+    fn push_processing_instruction_target(&mut self, _: &[u8]) {}
+    fn push_processing_instruction_data(&mut self, _: &[u8]) {}
     fn set_doctype_public_identifier(&mut self, _: &[u8]) {}
     fn set_doctype_system_identifier(&mut self, _: &[u8]) {}
     fn set_force_quirks(&mut self) {}

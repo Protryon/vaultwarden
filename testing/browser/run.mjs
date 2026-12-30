@@ -13,6 +13,8 @@ const out = path.join(here, 'output');
 const image = process.env.IMAGE;
 const binary = path.resolve(process.env.SERVER || path.join(repo, 'target/debug/vaultwarden'));
 const parallel = Number(process.env.JOBS || Math.max(2, Math.floor(os.cpus().length / 2)));
+// Another Postgres than that of testing/docker-compose.yml
+const dbServer = { container: process.env.DB_CONTAINER || 'vaultwarden-test-postgres', port: Number(process.env.VW_TEST_DB_PORT || 5433) };
 const flowTimeout = 180_000;
 
 // Each server has its own database, and `port` + 1000 serves it with TLS. Only the second has the flags for v2 encryption turned on.
@@ -56,7 +58,7 @@ function startTls() {
 
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const sql = (...statements) =>
-  docker('exec', 'vaultwarden-test-postgres', 'psql', '-q', '-U', 'vaultwarden', 'postgres', ...statements.flatMap((s) => ['-c', s]));
+  docker('exec', dbServer.container, 'psql', '-q', '-U', 'vaultwarden', 'postgres', ...statements.flatMap((s) => ['-c', s]));
 
 /** The web vault that the Dockerfile ships, or that of WEB_VAULT. */
 function webVault() {
@@ -90,7 +92,7 @@ async function startServer(name, mailPort, vault) {
   fs.writeFileSync(
     path.join(dir, 'config.yaml'),
     `api_bind: 127.0.0.1:${port}
-db: { host: 127.0.0.1, port: 5433, username: vaultwarden, password: vaultwarden, database: ${database} }
+db: { host: 127.0.0.1, port: ${dbServer.port}, username: vaultwarden, password: vaultwarden, database: ${database} }
 data: ${image ? '/data' : path.join(dir, 'data')}
 public: ${publicUrl(servers[name])}
 web_vault: ${image ? '/web-vault' : vault}
@@ -198,7 +200,7 @@ try {
   const total = queue.length;
   await Promise.all(
     Array.from({ length: parallel }, async () => {
-      for (let job; (job = queue.shift()); ) if (!(await runFlow(job))) failed++;
+      for (let job; (job = queue.shift());) if (!(await runFlow(job))) failed++;
     }),
   );
   console.log(`${total - failed} of ${total} flows passed`);

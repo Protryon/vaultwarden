@@ -6,7 +6,7 @@
 # match the version here.
 FROM docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7 as vault
 
-FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-slim-bookworm AS planner
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-slim-trixie AS planner
 WORKDIR /plan
 
 COPY ./src ./src
@@ -17,7 +17,7 @@ COPY ./Cargo.toml .
 
 RUN cargo chef prepare --recipe-path recipe.json
 
-FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-bookworm AS builder
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-trixie AS builder
 
 WORKDIR /build
 RUN apt-get update && apt-get install cmake -y
@@ -34,12 +34,12 @@ COPY ./Cargo.toml .
 
 RUN cargo build --release -p vaultwarden && mv /build/target/release/vaultwarden /build/target/vaultwarden
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 WORKDIR /runtime
 
 COPY --from=builder /build/target/vaultwarden /runtime/vaultwarden
 COPY --from=vault /web-vault /web-vault
 
-RUN apt-get update && apt-get install libssl3 ca-certificates -y && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install libssl3t64 ca-certificates -y && rm -rf /var/lib/apt/lists/*
 
 ENTRYPOINT ["/runtime/vaultwarden"]
