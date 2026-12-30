@@ -163,7 +163,7 @@ pub async fn send_register_verify_email(email: &str, token: &str) -> Result<()> 
         "email/register_verify_email",
         json!({
             // Anchor `#` must precede the query so the SPA router picks it up.
-            "url": format!("{}/#/finish-signup/?{query_string}", &*PUBLIC_NO_TRAILING_SLASH),
+            "url": format!("{}/#/finish-signup/?{query_string}", *PUBLIC_NO_TRAILING_SLASH),
             "img_src": &*SMTP_IMAGE_SRC,
             "email": email,
         }),
@@ -231,7 +231,7 @@ pub async fn send_single_org_removed_from_org(address: &str, org_name: &str) -> 
 /// the query, for the web vault's router to see it.
 fn invite_url(route: &str, params: &[(&str, &str)]) -> String {
     let query = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
-    format!("{}/#/{route}/?{query}", &*PUBLIC_NO_TRAILING_SLASH)
+    format!("{}/#/{route}/?{query}", *PUBLIC_NO_TRAILING_SLASH)
 }
 
 /// `org_id` is None for an invitation to the server itself.
@@ -622,7 +622,7 @@ mod tests {
         let link = org_invite_url(&user, Some(org_id), "R&D #1", "to.k-en");
 
         let (page, query) = link.split_once('?').unwrap();
-        assert_eq!(page, format!("{}/#/accept-organization/", &*PUBLIC_NO_TRAILING_SLASH));
+        assert_eq!(page, format!("{}/#/accept-organization/", *PUBLIC_NO_TRAILING_SLASH));
         let params: std::collections::HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         for (name, value) in [
             ("email", "a+b@test.example"),

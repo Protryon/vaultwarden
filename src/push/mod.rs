@@ -90,7 +90,7 @@ pub async fn register_push_device(user_uuid: Uuid, device: Device) -> Result<()>
         "pushToken": device.push_token
     });
 
-    let auth_header = format!("Bearer {}", &auth_push_token);
+    let auth_header = format!("Bearer {}", auth_push_token);
     let mut url = push.relay_uri.clone();
     url.path_segments_mut().unwrap().push("push");
     url.path_segments_mut().unwrap().push("register");
@@ -116,7 +116,7 @@ pub async fn unregister_push_device(push_uuid: Uuid) -> Result<()> {
     };
     let auth_push_token = get_auth_push_token().await?;
 
-    let auth_header = format!("Bearer {}", &auth_push_token);
+    let auth_header = format!("Bearer {}", auth_push_token);
 
     let mut url = push.relay_uri.clone();
     url.path_segments_mut().unwrap().push("push");
@@ -271,7 +271,7 @@ async fn send_to_push_relay(notification_data: Value) {
         }
     };
 
-    let auth_header = format!("Bearer {}", &auth_push_token);
+    let auth_header = format!("Bearer {}", auth_push_token);
 
     let mut url = push.relay_uri.clone();
     url.path_segments_mut().unwrap().push("push");

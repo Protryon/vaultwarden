@@ -95,7 +95,6 @@ fn render_admin_login(msg: Option<&str>, redirect: Option<String>) -> Result<Htm
         "redirect": redirect,
         "urlpath": &*PUBLIC_NO_TRAILING_SLASH,
     });
-    println!("urlpath = '{}'", &*PUBLIC_NO_TRAILING_SLASH);
 
     // Return the page
     let text = crate::templates::render_template(BASE_TEMPLATE, &json)?;
@@ -957,7 +956,7 @@ impl<'a> FromRequestParts<'a> for AdminToken {
         if decode_admin(access_token).is_err() {
             // Remove admin cookie
             cookies = cookies.remove(Cookie::build((COOKIE_NAME, "")).path(admin_path().to_string()).build());
-            error!("Invalid or expired admin JWT. IP: {}.", &ip.ip);
+            error!("Invalid or expired admin JWT. IP: {}.", ip.ip);
             return Err(Error::response((cookies, admin_path())));
         }
 

@@ -347,7 +347,7 @@ pub async fn generate_webauthn_login(user_uuid: Uuid, conn: &Conn) -> Result<Jso
     state["ast"]["policy"] = Value::String("discouraged".to_owned());
 
     // Add appid, this is only needed for U2F compatibility
-    let app_id = format!("{}/app-id.json", &*PUBLIC_NO_TRAILING_SLASH);
+    let app_id = format!("{}/app-id.json", *PUBLIC_NO_TRAILING_SLASH);
     state["ast"]["appid"] = Value::String(app_id.clone());
 
     response.public_key.user_verification = UserVerificationPolicy::Discouraged_DO_NOT_USE;

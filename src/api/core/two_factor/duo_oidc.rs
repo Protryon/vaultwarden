@@ -144,7 +144,9 @@ impl DuoClient {
 
     // Given a serde-serializable struct, attempt to encode it as a JWT.
     fn encode_duo_jwt<T: Serialize>(&self, jwt_payload: T) -> Result<String> {
-        match jsonwebtoken::encode(&Header::new(JWT_SIGNATURE_ALG), &jwt_payload, &EncodingKey::from_secret(self.client_secret.as_bytes())) {
+        let token =
+            EncodingKey::from_secret(self.client_secret.as_bytes()).and_then(|key| jsonwebtoken::encode(&Header::new(JWT_SIGNATURE_ALG), &jwt_payload, &key));
+        match token {
             Ok(token) => Ok(token),
             Err(e) => err!(format!("Error encoding Duo JWT: {e:?}")),
         }
@@ -264,8 +266,9 @@ impl DuoClient {
         validation.set_audience(&[&self.client_id]);
         validation.set_issuer(&[token_url.as_str()]);
 
-        let token_data = match jsonwebtoken::decode::<IdTokenClaims>(&response.id_token, &DecodingKey::from_secret(self.client_secret.as_bytes()), &validation)
-        {
+        let token_data = DecodingKey::from_secret(self.client_secret.as_bytes())
+            .and_then(|key| jsonwebtoken::decode::<IdTokenClaims>(&response.id_token, &key, &validation));
+        let token_data = match token_data {
             Ok(c) => c,
             Err(e) => err!(format!("Failed to decode Duo token {e:?}")),
         };

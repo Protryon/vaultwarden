@@ -568,6 +568,8 @@ pub enum LogOutReason {
     KeyRotation = 1,
 }
 
+// Lists every type the clients know, including the ones we never send
+#[allow(dead_code)]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum UpdateType {
     SyncCipherUpdate = 0,

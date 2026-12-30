@@ -563,16 +563,11 @@ fn parse_sizes(sizes: &str) -> (u16, u16) {
     let mut width: u16 = 0;
     let mut height: u16 = 0;
 
-    if !sizes.is_empty() {
-        match ICON_SIZE_REGEX.captures(sizes.trim()) {
-            None => {}
-            Some(dimensions) => {
-                if dimensions.len() >= 3 {
-                    width = dimensions[1].parse::<u16>().unwrap_or_default();
-                    height = dimensions[2].parse::<u16>().unwrap_or_default();
-                }
-            }
-        }
+    if let Some(dimensions) = ICON_SIZE_REGEX.captures(sizes.trim())
+        && dimensions.len() >= 3
+    {
+        width = dimensions[1].parse::<u16>().unwrap_or_default();
+        height = dimensions[2].parse::<u16>().unwrap_or_default();
     }
 
     (width, height)

@@ -281,7 +281,7 @@ pub fn obscure_email(email: &str) -> String {
         }
     };
 
-    format!("{}@{}", new_name, &domain)
+    format!("{}@{}", new_name, domain)
 }
 
 #[cfg(test)]

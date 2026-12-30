@@ -247,11 +247,9 @@ async fn create_organization(conn: AutoTxn, headers: Headers, data: Json<OrgData
     }
 
     let data: OrgData = data.0;
-    let (private_key, public_key) = if data.keys.is_some() {
-        let keys: OrgKeyData = data.keys.unwrap();
-        (Some(keys.encrypted_private_key), Some(keys.public_key))
-    } else {
-        (None, None)
+    let (private_key, public_key) = match data.keys {
+        Some(keys) => (Some(keys.encrypted_private_key), Some(keys.public_key)),
+        None => (None, None),
     };
 
     let org = Organization::new(data.name, data.billing_email, private_key, public_key);

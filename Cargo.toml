@@ -26,7 +26,6 @@ tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1"
 refinery = { version = "0.8", features = ["tokio-postgres"] }
 bb8 = "0.9"
 bb8-postgres = "0.9"
-jwt = "0.16"
 always_cell = "0.1"
 ipnetwork = { version = "0.21", features = ["serde"] }
 serde_with = "3.12"
@@ -45,7 +44,7 @@ hex = "0.4"
 varint-rs = "2.2.0"
 axol = { version = "0.2.0", git = "https://github.com/Protryon/axol.git" }
 
-jsonwebtoken = { version = "10.4", default-features = false, features = ["rust_crypto", "use_pem"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 
 fern = { version = "0.7", features = [] }
 tokio-tungstenite = "0.28"
@@ -56,6 +55,7 @@ serde = { version = "1.0.216", features = ["derive"] }
 serde_json = "1.0.135"
 rand = "0.10"
 ring = "0.17"
+subtle = "2.6"
 chrono = { version = "0.4.39", features = ["clock", "serde"], default-features = false }
 chrono-tz = "0.10"
 job_scheduler_ng = "2.0.4"
@@ -70,7 +70,7 @@ percent-encoding = "2.3" # URL encoding library used for URL's in the emails
 email_address = "0.2.9"
 handlebars = { version = "6.3", features = ["dir_source"] }
 grass_compiler = { version = "0.13.4", default-features = false } # compiles the web-vault customization stylesheet
-reqwest = { version = "0.12", features = ["stream", "json", "gzip", "brotli", "socks", "cookies", "hickory-dns"] }
+reqwest = { version = "0.13", features = ["native-tls", "charset", "http2", "system-proxy", "stream", "json", "form", "query", "gzip", "brotli", "socks", "cookies", "hickory-dns"], default-features = false }
 html5gum = "0.8"
 regex = { version = "1.11", features = ["std", "perf", "unicode-perl"], default-features = false }
 data-url = "0.3"

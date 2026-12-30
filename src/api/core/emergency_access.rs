@@ -734,7 +734,7 @@ mod tests {
         let view = grantee.post(&format!("{url}/view"), json!({})).await;
         view.assert_ok();
         let ids: Vec<_> = view.json()["ciphers"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
-        assert_eq!(ids, [own.clone()]);
+        assert_eq!(ids, std::slice::from_ref(&own));
 
         let mut attachments = Vec::new();
         for (client, cipher) in [(&grantor, &own), (&grantee, &others)] {

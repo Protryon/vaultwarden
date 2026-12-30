@@ -189,7 +189,7 @@ async fn duo_api_request(method: &str, path: &str, params: &str, data: &DuoData)
     use std::str::FromStr;
 
     // https://duo.com/docs/authapi#api-details
-    let url = format!("https://{}{}", &data.host, path);
+    let url = format!("https://{}{}", data.host, path);
     let date = Utc::now().to_rfc2822();
     let username = &data.integration_key;
     let fields = [&date, method, data.host.as_ref(), path, params];

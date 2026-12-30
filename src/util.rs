@@ -72,7 +72,7 @@ pub async fn app_headers(uri: Uri, mut res: Response) -> Response {
               https://api.forwardemail.net \
               ;\
             ",
-            icon_service_csp = &*ICON_SERVICE_CSP,
+            icon_service_csp = *ICON_SERVICE_CSP,
             allowed_iframe_ancestors = CONFIG.advanced.allowed_iframe_ancestors
         );
         res.headers.insert("content-security-policy", csp);

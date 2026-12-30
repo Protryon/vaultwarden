@@ -6,7 +6,7 @@
 # match the version here.
 FROM docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7 as vault
 
-FROM lukemathwalker/cargo-chef:0.1.73-rust-1.91.1-slim-bookworm AS planner
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-slim-bookworm AS planner
 WORKDIR /plan
 
 COPY ./src ./src
@@ -17,7 +17,7 @@ COPY ./Cargo.toml .
 
 RUN cargo chef prepare --recipe-path recipe.json
 
-FROM lukemathwalker/cargo-chef:0.1.73-rust-1.91.1-bookworm AS builder
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-bookworm AS builder
 
 WORKDIR /build
 RUN apt-get update && apt-get install cmake -y
