@@ -322,6 +322,27 @@ impl Organization {
     }
 }
 
+fn custom_permissions() -> Value {
+    json!({
+                // TODO: Add support for Custom User Roles
+                // See: https://bitwarden.com/help/article/user-types-access-control/#custom-role
+                "accessEventLogs": false,
+                "accessImportExport": false,
+                "accessReports": false,
+                "createNewCollections": false,
+                "editAnyCollection": false,
+                "deleteAnyCollection": false,
+                "editAssignedCollections": false,
+                "deleteAssignedCollections": false,
+                "manageGroups": false,
+                "managePolicies": false,
+                "manageSso": false, // Not supported
+                "manageUsers": false,
+                "manageResetPassword": false,
+                "manageScim": false // Not supported (Not AGPLv3 Licensed)
+    })
+}
+
 impl UserOrganization {
     pub async fn to_json(&self, conn: &Conn) -> Result<Value> {
         let org = Organization::get(conn, self.organization_uuid).await.ise()?.ok_or(Error::NotFound)?;
@@ -373,24 +394,7 @@ impl UserOrganization {
             "allowAdminAccessToAllCollectionItems": true,
             "flexibleCollections": false,
 
-            "permissions": {
-                // TODO: Add support for Custom User Roles
-                // See: https://bitwarden.com/help/article/user-types-access-control/#custom-role
-                "accessEventLogs": false,
-                "accessImportExport": false,
-                "accessReports": false,
-                "createNewCollections": false,
-                "editAnyCollection": false,
-                "deleteAnyCollection": false,
-                "editAssignedCollections": false,
-                "deleteAssignedCollections": false,
-                "manageGroups": false,
-                "managePolicies": false,
-                "manageSso": false, // Not supported
-                "manageUsers": false,
-                "manageResetPassword": false,
-                "manageScim": false // Not supported (Not AGPLv3 Licensed)
-            },
+            "permissions": custom_permissions(),
 
             "maxStorageGb": 10, // The value doesn't matter, we don't check server-side
 
@@ -473,6 +477,9 @@ impl UserOrganization {
             "status": status,
             "type": self.type_manager_as_custom(),
             "accessAll": self.access_all,
+            "externalId": user.external_id,
+            "permissions": (self.atype == UserOrgType::Manager).then(custom_permissions),
+            "revocationReason": null, // Not recorded
             "twoFactorEnabled": twofactor_enabled,
             "resetPasswordEnrolled": self.reset_password_key.is_some(),
             // The web vault warns about members that would have no way to log in without it.

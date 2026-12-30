@@ -92,6 +92,8 @@ impl Collection {
             "id": self.uuid,
             "organizationId": self.organization_uuid,
             "name": self.name,
+            "type": 0, // Shared. The other type holds the own items of one member, see UPSTREAM.md O11
+            "defaultUserCollectionEmail": null,
             "object": "collection",
         })
     }

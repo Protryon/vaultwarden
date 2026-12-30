@@ -684,6 +684,7 @@ mod tests {
         let resp = anon.post(&format!("/api/sends/access/{access_id}"), json!({ "password": null })).await;
         resp.assert_ok();
         assert_eq!(resp.json()["object"], "send-access");
+        assert_eq!(resp.json()["authType"], 2);
     }
 
     #[tokio::test]

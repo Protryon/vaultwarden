@@ -79,17 +79,16 @@ change — re-anchor before acting.
 
 ## Organizations + Public
 
-- **[MED] O3 — `to_json_user_details` missing member fields.** Omits `externalId`,
-  `permissions`, `creationDate` and `revocationReason`. Ours:
-  [organization.rs:375](src/db/models/organization.rs#L375). **dani: no** (dani emits most).
-- **[MED] O4 — Collection response missing `type`, `manage`, `unmanaged`, real `externalId`.**
-  `externalId` is hardcoded null (no DB column); `type` (shared/default-user), `manage`,
-  `unmanaged` never emitted. Ours: [collection.rs:84](src/db/models/collection.rs#L84),
-  [organizations.rs:346](src/api/core/organizations.rs#L346). **dani: partial** (real
-  `externalId` + `manage`; no `type`).
+- **[LOW] O3 — Members lack `creationDate`, and `revocationReason` is always null.** Neither is stored. BW
+  also has a null reason for members that were revoked before it kept them. **dani: no**.
+- **[LOW] O4 — Collection `externalId` is always null.** There is no column for it, and nothing that sets it as
+  long as the public API (O7) has no collections. **dani: yes**.
 - **[LOW] O11 — No default collection ("My Items") per member.** With the policy that centralizes the
   ownership of items, clients send a name for it (`defaultUserCollectionName`), which we ignore. Members
   have to pick one of the shared collections. **dani: yes**.
+- **[LOW] O12 — Access through groups adds to a member's own access.** In BW the own access to a collection
+  replaces that of the groups, even if it allows less, and of several groups the highest one counts as a whole.
+  Ours grants what any of them allows: [V16](migrations/V16__faster_auth_views.sql).
 - **[LOW] O7 — Public/directory-connector API largely unimplemented.** Only `ldap_import`
   exists, which doesn't put members that had an account before into groups (the external id is on the user); no public members/groups/collections/policies CRUD. Ours:
   [public.rs](src/api/core/public.rs). **dani: partial** (dani implements the full public API).
@@ -110,9 +109,6 @@ change — re-anchor before acting.
   than silently dropped, so nothing is unsafe, but the feature itself — per-recipient emailed
   OTP, `emails` stored and round-tripped on the Send — doesn't exist. Ours:
   [sends.rs](src/api/core/sends.rs). **dani: no** (also refuses).
-- **[MED] S4 — `authType` missing from Send-access response.** Anonymous access payload can't
-  advertise which challenge is required. Ours: [send.rs:191](src/db/models/send.rs#L191).
-  **dani: no** (both omit).
 - **[LOW] S7 — Grantee details emit zero-UUID/empty strings instead of null when absent.**
   Ours: [emergency_access.rs:116](src/db/models/emergency_access.rs#L116). **dani: no** (omits row).
 - **[LOW] S8 — Send-access `id` is raw UUID, not base64 accessId.** Internally consistent with

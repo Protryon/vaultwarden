@@ -399,33 +399,28 @@ async fn get_org_collections_details(Path(org_uuid): Path<Uuid>, headers: Manage
         Vec::new()
     };
 
+    let own_groups: HashSet<Uuid> = GroupUser::find_by_user(&conn, headers.user.uuid, org_uuid).await?.into_iter().map(|x| x.group_uuid).collect();
+
     for col in Collection::find_by_organization(&conn, org_uuid).await? {
-        let groups: Vec<Value> = coll_groups
-            .iter()
-            .filter(|collection_group| collection_group.collection_uuid == col.uuid)
-            .map(|collection_group| SelectionReadOnly::to_collection_group_details_read_only(collection_group).to_json())
-            .collect();
+        let col_groups: Vec<_> = coll_groups.iter().filter(|x| x.collection_uuid == col.uuid).collect();
+        let groups: Vec<Value> = col_groups.iter().map(|x| SelectionReadOnly::to_collection_group_details_read_only(x).to_json()).collect();
 
-        let mut assigned = false;
-        let users: Vec<Value> = coll_users
-            .iter()
-            .filter(|collection_user| collection_user.collection_uuid == col.uuid)
-            .map(|collection_user| {
-                // Remember `user_uuid` is swapped here with the `user_org.uuid` with a join during the `CollectionUser::find_by_organization` call.
-                // We check here if the current user is assigned to this collection or not.
-                if collection_user.user_uuid == user_org.user_uuid {
-                    assigned = true;
-                }
-                SelectionReadOnly::to_collection_user_details_read_only(collection_user).to_json()
-            })
-            .collect();
+        // Remember `user_uuid` is swapped here with the `user_org.uuid` with a join during the `CollectionUser::find_by_organization` call.
+        let col_users: Vec<_> = coll_users.iter().filter(|x| x.collection_uuid == col.uuid).collect();
+        let users: Vec<Value> = col_users.iter().map(|x| SelectionReadOnly::to_collection_user_details_read_only(x).to_json()).collect();
 
-        if user_org.access_all {
-            assigned = true;
-        }
+        // What the current user was given, by themselves or through a group: (read only, hide passwords, manage)
+        let own = col_users.iter().filter(|x| x.user_uuid == user_org.user_uuid).map(|x| (x.read_only, x.hide_passwords, x.manage));
+        let of_groups = col_groups.iter().filter(|x| own_groups.contains(&x.group_uuid)).map(|x| (x.read_only, x.hide_passwords, x.manage));
+        let access = own.chain(of_groups).reduce(|a, b| (a.0 && b.0, a.1 && b.1, a.2 || b.2));
+        let (read_only, hide_passwords, manage) = access.unwrap_or_default();
 
         let mut json_object = col.to_json();
-        json_object["assigned"] = json!(assigned);
+        json_object["assigned"] = json!(access.is_some() || user_org.access_all);
+        json_object["readOnly"] = json!(read_only);
+        json_object["hidePasswords"] = json!(hide_passwords);
+        json_object["manage"] = json!(manage);
+        json_object["unmanaged"] = json!(!col_users.iter().any(|x| x.manage) && !col_groups.iter().any(|x| x.manage));
         json_object["users"] = json!(users);
         json_object["groups"] = json!(groups);
         json_object["object"] = json!("collectionAccessDetails");
@@ -4431,5 +4426,18 @@ mod tests {
         let details = owner.get(&format!("/api/organizations/{org_id}/collections/details")).await.json();
         let details = details["data"].as_array().unwrap().iter().find(|c| c["id"] == *collection).unwrap().clone();
         assert_eq!((details["groups"].as_array().unwrap().len(), &details["users"][0]["id"]), (1, &json!(member_id)), "{details}");
+        assert_eq!((&details["unmanaged"], &details["type"]), (&json!(true), &json!(0)), "{details}");
+
+        // Access through a group and one's own add up
+        let own = json!([{ "id": collection, "readOnly": false, "hidePasswords": true, "manage": true }]);
+        let body = json!({ "type": 4, "accessAll": false, "collections": own, "groups": [], "permissions": {} });
+        owner.put(&format!("/api/organizations/{org_id}/users/{member_id}"), body).await.assert_ok();
+        let single = owner.get(&format!("/api/organizations/{org_id}/users/{member_id}")).await.json();
+        assert_eq!((&single["type"], single["permissions"].is_object()), (&json!(4), true), "{single}");
+        let details = member.get(&format!("/api/organizations/{org_id}/collections/details")).await.json();
+        let details = details["data"].as_array().unwrap().iter().find(|c| c["id"] == *collection).unwrap().clone();
+        for (key, value) in [("assigned", true), ("readOnly", false), ("manage", true), ("unmanaged", false)] {
+            assert_eq!(details[key], value, "{key}: {details}");
+        }
     }
 }

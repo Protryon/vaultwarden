@@ -177,9 +177,7 @@ impl Send {
             "maxAccessCount": self.max_access_count,
             "accessCount": self.access_count,
             "password": self.password_hash.as_deref().map(|h| BASE64URL_NOPAD.encode(h)),
-            // Newer clients key their access UX off authType: Password=1, None=2.
-            // (Email=0, send-to-specific-emails, is not supported.)
-            "authType": if self.password_hash.is_some() { 1 } else { 2 },
+            "authType": self.auth_type(),
             "disabled": self.disabled,
             "hideEmail": self.hide_email.unwrap_or(false),
 
@@ -188,6 +186,16 @@ impl Send {
             "deletionDate": format_date(&self.deletion_date),
             "object": "send",
         })
+    }
+
+    /// Newer clients key their access UX off this: Password=1, None=2.
+    /// (Email=0, send-to-specific-emails, is not supported.)
+    fn auth_type(&self) -> i32 {
+        if self.password_hash.is_some() {
+            1
+        } else {
+            2
+        }
     }
 
     pub async fn to_json_access(&self, conn: &Conn) -> Result<Value> {
@@ -208,6 +216,7 @@ impl Send {
             "text": if self.atype == SendType::Text { Some(&data) } else { None },
             "file": if self.atype == SendType::File { Some(&data) } else { None },
 
+            "authType": self.auth_type(),
             "expirationDate": self.expiration_date.as_ref().map(format_date),
             "creatorIdentifier": self.creator_identifier(conn).await.ise()?,
             "object": "send-access",
