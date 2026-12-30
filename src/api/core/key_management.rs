@@ -544,6 +544,9 @@ async fn rotate(conn: AutoTxn, headers: Headers, data: Rotation) -> Result<()> {
             }
         } else if new_key.is_some() {
             membership.reset_password_key = new_key;
+        } else if membership.revoked {
+            // Clients don't know about an organization that revoked them, and the old one is useless now.
+            membership.reset_password_key = None;
         } else {
             err!("All existing reset password keys must be included in the rotation")
         }
@@ -917,10 +920,17 @@ mod tests {
         again["oldUserKeyId"] = json!(NEW_KEY_ID);
         client.post(ROTATE, again.clone()).await.assert_status(400);
         again["unlockData"]["organizationAccountRecoveryUnlockData"] = json!([{ "organizationId": org_id, "resetPasswordKey": "4.v2recovery" }]);
-        client.post(ROTATE, again).await.assert_ok();
+        client.post(ROTATE, again.clone()).await.assert_ok();
         let rotated = membership().await;
         assert_eq!(rotated.reset_password_key.as_deref(), Some("4.v2recovery"));
         assert!(rotated.v2_upgrade_token.is_none());
+
+        // Someone revoked can still rotate, although clients don't list that organization.
+        client.sql("UPDATE user_organizations SET revoked = true WHERE user_uuid = $1", &[&user_uuid]).await;
+        again["unlockData"]["organizationAccountRecoveryUnlockData"] = json!([]);
+        client.login().await;
+        client.post(ROTATE, again).await.assert_ok();
+        assert!(membership().await.reset_password_key.is_none());
 
         // The items are intact for a fresh login.
         client.login().await;
