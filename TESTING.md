@@ -159,7 +159,7 @@ The member fixtures rely on mail being disabled (existing invitees auto-accept).
 - [x] `POST /ciphers/purge` (personal vault; wrong password rejected)
 - [ ] attachment share (`/attachment/:id/share`)
 - [ ] bulk share (`PUT /ciphers/share`)
-- [ ] purge org vault (`POST /ciphers/purge?organizationId=`)
+- [x] purge org vault (`POST /ciphers/purge?organizationId=`), only by a confirmed owner
 - [ ] admin variants (`/admin`, `-admin`) — need org admin fixture
 
 ## Organizations — `core/organizations.rs`
@@ -235,6 +235,7 @@ The member fixtures rely on mail being disabled (existing invitees auto-accept).
 - [x] login requires TOTP, then succeeds with a valid code (real code generation)
 - [x] `POST /two-factor/disable` (type 0)
 - [x] recover: `get-recover` + `recover` (clears all 2FA)
+- [x] login with a remembered device, and with the recovery code
 - [-] email 2FA — needs SMTP
 - [-] yubikey / duo / webauthn — need external services / secrets
 

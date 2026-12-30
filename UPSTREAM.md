@@ -45,7 +45,7 @@ change — re-anchor before acting.
 - **[LOW] C5 — `encryptedFor` (cipher request) silently dropped.** BW `CipherRequestModel.cs:18`.
   No consumer today. **dani: no**.
 - **[LOW] C6 — Attachment `fileSize` is `i32`, no `lastKnownRevisionDate`.** BW uses `long` +
-  optional stale-check date; single attachments >2 GiB fail to reserve. Ours:
+  optional stale-check date; the limit is 525 MB, like that of the clients. Ours:
   [ciphers.rs:791](src/api/core/ciphers.rs#L791). **dani: partial** (i64 sizes, no date guard).
 - **[LOW] C7 — `data`-vs-structured precedence reversed.** When a client sends both, BW honors
   `data`; we honor the structured object. Ours: [ciphers.rs:439](src/api/core/ciphers.rs#L439).
@@ -88,7 +88,12 @@ change — re-anchor before acting.
   have to pick one of the shared collections. **dani: yes**.
 - **[LOW] O12 — Access through groups adds to a member's own access.** In BW the own access to a collection
   replaces that of the groups, even if it allows less, and of several groups the highest one counts as a whole.
-  Ours grants what any of them allows: [V16](migrations/V16__faster_auth_views.sql).
+  Ours grants what any of them allows: [V21](migrations/V21__org_items_without_collection.sql).
+- **[LOW] O13 — Policies remove members instead of revoking them.** Turning on the 2FA or the single
+  organization policy deletes the memberships that don't comply, as does turning off one's last 2FA method.
+  Using the recovery code leaves them alone. **dani: yes** (revokes them in all these cases).
+- **[LOW] O14 — Limited managers see all collections, and can create some.** They get the names and
+  assignments of every collection of the organization, not only of their own. **dani: yes**.
 - **[LOW] O7 — Public/directory-connector API largely unimplemented.** Only `ldap_import`
   exists, which doesn't put members that had an account before into groups (the external id is on the user); no public members/groups/collections/policies CRUD. Ours:
   [public.rs](src/api/core/public.rs). **dani: partial** (dani implements the full public API).

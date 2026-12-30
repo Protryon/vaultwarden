@@ -34,7 +34,7 @@ These change how nearly every file works, so keep them in mind before porting an
 - **Configuration:** environment variables → a single **`config.yaml`** (see `config.rs`).
 - **Authorization via SQL views:** access control for collections and ciphers is computed
   in the database through the `user_collection_auth` and `user_cipher_auth` views
-  (latest version: `migrations/V16__faster_auth_views.sql`), not in Rust. Queries join against these views to determine
+  (latest versions: `migrations/V16__faster_auth_views.sql` and `V21__org_items_without_collection.sql`), not in Rust. Queries join against these views to determine
   `read_only` / `hide_passwords`.
 - **`UserOrganization` is no longer a first-class entity** — a user's membership in an org
   is the compound primary key `(user_uuid, organization_uuid)` in `user_organizations`.
